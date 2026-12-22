@@ -34,36 +34,67 @@ function getStorageUrl(path) {
   return data?.publicUrl || '';
 }
 
+function AvatarCircle({ src, name, size = 'w-10 h-10', textSize = 'text-xs' }) {
+  const url = getStorageUrl(src);
+  const initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
+  if (url) {
+    return (
+      <img
+        src={url}
+        alt={name || 'Avatar'}
+        className={`${size} rounded-full object-cover border-2 border-neutral-900 shrink-0 bg-amber-200`}
+      />
+    );
+  }
+  return (
+    <div
+      className={`${size} rounded-full border-2 border-neutral-900 bg-amber-300 flex items-center justify-center font-black ${textSize} shrink-0`}
+    >
+      {initial}
+    </div>
+  );
+}
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [tab, setTab] = useState('chat');
+  const [mobilePane, setMobilePane] = useState('list');
   const [authMode, setAuthMode] = useState('login');
   const [error, setError] = useState('');
+  const [infoMsg, setInfoMsg] = useState('');
   const [toast, setToast] = useState('');
 
   const [conversations, setConversations] = useState([]);
   const [activeConvId, setActiveConvId] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [hiddenMessageIds, setHiddenMessageIds] = useState([]);
+  const [deleteTarget, setDeleteTarget] = useState(null);
   const [text, setText] = useState('');
   const [file, setFile] = useState(null);
   const [showEmoji, setShowEmoji] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
+  const [searching, setSearching] = useState(false);
+  const [contacts, setContacts] = useState([]);
+
   const [stories, setStories] = useState([]);
   const [activeStoryGroup, setActiveStoryGroup] = useState(null);
   const [storyFile, setStoryFile] = useState(null);
   const [storyCaption, setStoryCaption] = useState('');
+  const [storyBg, setStoryBg] = useState('bg-amber-200');
   const [showStoryModal, setShowStoryModal] = useState(false);
 
   const [notifications, setNotifications] = useState([]);
   const [profileForm, setProfileForm] = useState({
     username: '',
     bio: '',
-    current_password: '',
     new_password: '',
   });
+  const [avatarFile, setAvatarFile] = useState(null);
+  const [avatarPreview, setAvatarPreview] = useState('');
 
   const showToast = (msg) => {
     setToast(msg);
@@ -106,7 +137,6 @@ export default function App() {
 
   async function fetchConversations(currentUserId = user?.id) {
     if (!supabase || !currentUserId) return [];
-
     const { data: myParts, error: partErr } = await supabase
       .from('conversation_participants')
       .select('conversation_id')
@@ -116,23 +146,29 @@ export default function App() {
     const convIds = (myParts || []).map((r) => r.conversation_id);
     if (!convIds.length) return [];
 
-    const [{ data: convs }, { data: parts }, { data: msgs }] = await Promise.all([
-      supabase.from('conversations').select('id, created_at').in('id', convIds),
-      supabase
-        .from('conversation_participants')
-        .select('conversation_id, user_id')
-        .in('conversation_id', convIds),
-      supabase
-        .from('messages')
-        .select('id, conversation_id, sender_id, message_type, content, created_at, read_at')
-        .in('conversation_id', convIds)
-        .order('created_at', { ascending: false }),
-    ]);
+    const [{ data: convs }, { data: parts }, { data: msgs }, { data: hiddenConvs }] =
+      await Promise.all([
+        supabase.from('conversations').select('id, created_at').in('id', convIds),
+        supabase
+          .from('conversation_participants')
+          .select('conversation_id, user_id')
+          .in('conversation_id', convIds),
+        supabase
+          .from('messages')
+          .select('id, conversation_id, sender_id, message_type, content, created_at, read_at, deleted_for_everyone')
+          .in('conversation_id', convIds)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('hidden_conversations')
+          .select('conversation_id, hidden_at')
+          .eq('user_id', currentUserId),
+      ]);
+
+    const hiddenMap = new Map((hiddenConvs || []).map((h) => [h.conversation_id, h.hidden_at]));
 
     const peerIds = [
       ...new Set((parts || []).map((p) => p.user_id).filter((id) => id !== currentUserId)),
     ];
-
     const { data: peers } = peerIds.length
       ? await supabase
           .from('users')
@@ -144,6 +180,12 @@ export default function App() {
     const convMap = new Map((convs || []).map((c) => [c.id, c]));
 
     return convIds
+      .filter((convId) => {
+        const hiddenAt = hiddenMap.get(convId);
+        if (!hiddenAt) return true;
+        const latestMsg = (msgs || []).find((m) => m.conversation_id === convId);
+        return latestMsg ? new Date(latestMsg.created_at) > new Date(hiddenAt) : false;
+      })
       .map((convId) => {
         const peerPart = (parts || []).find(
           (p) => p.conversation_id === convId && p.user_id !== currentUserId
@@ -152,7 +194,7 @@ export default function App() {
         const convMsgs = (msgs || []).filter((m) => m.conversation_id === convId);
         const lastMsg = convMsgs[0] || null;
         const unreadCount = convMsgs.filter(
-          (m) => m.sender_id !== currentUserId && !m.read_at
+          (m) => m.sender_id !== currentUserId && !m.read_at && !m.deleted_for_everyone
         ).length;
 
         return {
@@ -162,7 +204,9 @@ export default function App() {
           peer_avatar: peer?.profile_picture || null,
           peer_online: Boolean(peer?.is_online),
           peer_last_seen: peer?.last_seen || null,
-          last_content: lastMsg?.content || null,
+          last_content: lastMsg?.deleted_for_everyone
+            ? 'Pesan ini telah dihapus'
+            : lastMsg?.content || (lastMsg ? `[${lastMsg.message_type}]` : null),
           last_type: lastMsg?.message_type || null,
           last_at: lastMsg?.created_at || convMap.get(convId)?.created_at || null,
           unread_count: unreadCount,
@@ -187,7 +231,7 @@ export default function App() {
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const { data } = await supabase
       .from('stories')
-      .select('id, user_id, media_path, media_type, caption, created_at')
+      .select('id, user_id, media_path, media_type, caption, bg_class, created_at')
       .gte('created_at', since)
       .order('created_at', { ascending: false });
 
@@ -211,7 +255,7 @@ export default function App() {
       }
       grouped.get(s.user_id).items.push({
         ...s,
-        media_url: getStorageUrl(s.media_path),
+        media_url: s.media_path ? getStorageUrl(s.media_path) : '',
       });
     }
     return [...grouped.values()];
@@ -231,7 +275,6 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
-
     async function bootstrapAuth() {
       try {
         if (!supabase) {
@@ -247,7 +290,6 @@ export default function App() {
           setProfileForm({
             username: mapped.username,
             bio: mapped.bio || '',
-            current_password: '',
             new_password: '',
           });
         }
@@ -257,7 +299,6 @@ export default function App() {
         if (mounted) setLoading(false);
       }
     }
-
     bootstrapAuth();
 
     const { data: sub } = supabase
@@ -274,7 +315,6 @@ export default function App() {
           setProfileForm({
             username: mapped.username,
             bio: mapped.bio || '',
-            current_password: '',
             new_password: '',
           });
         })
@@ -289,7 +329,7 @@ export default function App() {
   async function handleGoogleLogin() {
     setError('');
     if (!supabase) {
-      setError('VITE_SUPABASE_URL atau VITE_SUPABASE_ANON_KEY belum diatur');
+      setError('Konfigurasi Supabase belum diatur');
       return;
     }
     const { error: oauthErr } = await supabase.auth.signInWithOAuth({
@@ -327,24 +367,11 @@ export default function App() {
       }
     };
 
-    const onPresence = ({ user_id, is_online, last_seen }) => {
-      setConversations((prev) =>
-        prev.map((c) =>
-          c.peer_id === user_id
-            ? { ...c, peer_online: is_online, peer_last_seen: last_seen || c.peer_last_seen }
-            : c
-        )
-      );
-    };
-
     socket.on('message:new', onNewMessage);
     socket.on('message:read_ack', onReadAck);
-    socket.on('presence:update', onPresence);
-
     return () => {
       socket.off('message:new', onNewMessage);
       socket.off('message:read_ack', onReadAck);
-      socket.off('presence:update', onPresence);
       socket.disconnect();
     };
   }, [user, activeConvId]);
@@ -353,6 +380,7 @@ export default function App() {
     if (!supabase || !user) return;
     setActiveConvId(convId);
     setTab('chat');
+    setMobilePane('room');
     socket.emit('conversation:join', convId);
 
     await supabase
@@ -362,12 +390,19 @@ export default function App() {
       .neq('sender_id', user.id)
       .is('read_at', null);
 
-    const { data: msgs } = await supabase
-      .from('messages')
-      .select('id, conversation_id, sender_id, message_type, content, media_path, media_name, created_at, read_at')
-      .eq('conversation_id', convId)
-      .order('created_at', { ascending: true });
+    const [{ data: msgs }, { data: hiddenRows }] = await Promise.all([
+      supabase
+        .from('messages')
+        .select('id, conversation_id, sender_id, message_type, content, media_path, media_name, created_at, read_at, deleted_for_everyone')
+        .eq('conversation_id', convId)
+        .order('created_at', { ascending: true }),
+      supabase
+        .from('hidden_messages')
+        .select('message_id')
+        .eq('user_id', user.id),
+    ]);
 
+    setHiddenMessageIds((hiddenRows || []).map((r) => r.message_id));
     setMessages(msgs || []);
     socket.emit('message:read', { conversationId: convId });
     const convs = await fetchConversations(user.id);
@@ -376,93 +411,92 @@ export default function App() {
 
   async function handleAuthSubmit(e) {
     e.preventDefault();
+    if (submitting) return;
     setError('');
-    if (!supabase) {
-      setError('Konfigurasi Supabase belum ada');
-      return;
-    }
+    setInfoMsg('');
+    setSubmitting(true);
 
     const fd = new FormData(e.currentTarget);
     const payload = Object.fromEntries(fd.entries());
 
     try {
+      if (!supabase) throw new Error('Konfigurasi Supabase belum ada');
       if (authMode === 'login') {
         const email = String(payload.email || '').trim();
         const password = String(payload.password || '');
-        if (!email) throw new Error('Masukkan email yang terdaftar');
-
-        const { data, error: signErr } = await supabase.auth.signInWithPassword({
-          email,
-          password,
-        });
+        const { data, error: signErr } = await supabase.auth.signInWithPassword({ email, password });
         if (signErr) throw signErr;
-
         const profile = await ensureProfile(data.user);
-        const mapped = mapAuthUser(data.user, profile);
-        setUser(mapped);
-        setProfileForm({
-          username: mapped.username,
-          bio: mapped.bio || '',
-          current_password: '',
-          new_password: '',
-        });
+        setUser(mapAuthUser(data.user, profile));
       } else {
         const email = String(payload.email || '').trim();
-        const username = String(payload.username || '').trim().toLowerCase();
+        const username = String(payload.username || '').trim().toLowerCase().replace(/^@/, '');
         const phoneNumber = String(payload.phone_number || '').trim();
         const password = String(payload.password || '');
         const confirmPassword = String(payload.confirm_password || '');
-
-        if (!email) throw new Error('Email wajib diisi untuk daftar Supabase');
         if (password.length < 8) throw new Error('Password minimal 8 karakter');
         if (password !== confirmPassword) throw new Error('Konfirmasi password tidak cocok');
 
         const { data, error: upErr } = await supabase.auth.signUp({
           email,
           password,
-          options: {
-            data: {
-              username,
-              phone_number: phoneNumber,
-            },
-          },
+          options: { data: { username, phone_number: phoneNumber } },
         });
         if (upErr) throw upErr;
-
         if (!data.session) {
-          showToast('Akun dibuat. Cek email untuk verifikasi (atau matikan Confirm email di Supabase).');
+          setInfoMsg('Akun terdaftar. Cek inbox/Spam untuk verifikasi email lalu login.');
           return;
         }
-
         const profile = await ensureProfile(data.user);
-        const mapped = mapAuthUser(data.user, profile);
-        setUser(mapped);
+        setUser(mapAuthUser(data.user, profile));
       }
     } catch (err) {
       setError(err.message || 'Gagal autentikasi');
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function handleSearch(q) {
     setSearchQuery(q);
-    if (!supabase || !q.trim()) return setSearchResults([]);
-    const { data } = await supabase
-      .from('users')
-      .select('id, username')
-      .ilike('username', `%${q.trim()}%`)
-      .limit(10);
-    setSearchResults((data || []).filter((u) => u.id !== user?.id));
+    if (!supabase || !user) return;
+    const clean = q.trim().toLowerCase().replace(/^@/, '');
+    setSearching(true);
+    try {
+      const query = supabase
+        .from('users')
+        .select('id, username, phone_number, bio, profile_picture')
+        .neq('id', user.id)
+        .limit(15);
+
+      const { data, error: qErr } = clean
+        ? await query.or(`username.ilike.%${clean}%,phone_number.ilike.%${clean}%`)
+        : await query.order('username', { ascending: true });
+
+      if (qErr) throw qErr;
+      setSearchResults(data || []);
+    } catch (err) {
+      setError(err.message || 'Gagal mencari kontak');
+    } finally {
+      setSearching(false);
+    }
+  }
+
+  function addContactLocal(targetUser) {
+    setContacts((prev) =>
+      prev.some((c) => c.id === targetUser.id) ? prev : [targetUser, ...prev]
+    );
+    showToast(`@${targetUser.username} ditambahkan ke kontak`);
   }
 
   async function startChatWith(targetUserId) {
     if (!supabase || !user || targetUserId === user.id) return;
-
     const { data: myConvs } = await supabase
       .from('conversation_participants')
       .select('conversation_id')
       .eq('user_id', user.id);
-
     const myIds = (myConvs || []).map((r) => r.conversation_id);
+
     if (myIds.length) {
       const { data: shared } = await supabase
         .from('conversation_participants')
@@ -470,10 +504,12 @@ export default function App() {
         .eq('user_id', targetUserId)
         .in('conversation_id', myIds)
         .limit(1);
-
       if (shared?.[0]?.conversation_id) {
-        setSearchQuery('');
-        setSearchResults([]);
+        await supabase
+          .from('hidden_conversations')
+          .delete()
+          .eq('user_id', user.id)
+          .eq('conversation_id', shared[0].conversation_id);
         await openConversation(shared[0].conversation_id);
         return;
       }
@@ -494,8 +530,6 @@ export default function App() {
       { conversation_id: conv.id, user_id: targetUserId },
     ]);
 
-    setSearchQuery('');
-    setSearchResults([]);
     await openConversation(conv.id);
   }
 
@@ -513,7 +547,6 @@ export default function App() {
       mediaPath = `messages/${activeConvId}/${user.id}-${Date.now()}${ext}`;
       mediaMime = file.type || 'application/octet-stream';
       mediaName = file.name;
-
       if (mediaMime.startsWith('image/')) messageType = 'image';
       else if (mediaMime.startsWith('video/')) messageType = 'video';
       else messageType = 'file';
@@ -539,7 +572,7 @@ export default function App() {
         media_mime: mediaMime,
         media_name: mediaName,
       })
-      .select('id, conversation_id, sender_id, message_type, content, media_path, media_name, created_at, read_at')
+      .select('id, conversation_id, sender_id, message_type, content, media_path, media_name, created_at, read_at, deleted_for_everyone')
       .single();
 
     if (msgErr) {
@@ -550,62 +583,146 @@ export default function App() {
     setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
     setText('');
     setFile(null);
-
-    const { data: peers } = await supabase
-      .from('conversation_participants')
-      .select('user_id')
-      .eq('conversation_id', activeConvId)
-      .neq('user_id', user.id);
-
-    if (peers?.length) {
-      await supabase.from('notifications').insert(
-        peers.map((p) => ({
-          user_id: p.user_id,
-          type: 'message',
-          reference_id: msg.id,
-          actor_id: user.id,
-          preview: content || `[${messageType}]`,
-        }))
-      );
-    }
-
     await refreshAll(user.id);
+  }
+
+  async function handleDeleteMessageForMe(msg) {
+    if (!supabase || !user || !msg) return;
+    const { error: err } = await supabase
+      .from('hidden_messages')
+      .upsert({ user_id: user.id, message_id: msg.id }, { onConflict: 'user_id,message_id' });
+    if (err) return setError(err.message);
+
+    setHiddenMessageIds((prev) => (prev.includes(msg.id) ? prev : [...prev, msg.id]));
+    setDeleteTarget(null);
+    showToast('Pesan dihapus untuk Anda');
+  }
+
+  async function handleDeleteMessageForEveryone(msg) {
+    if (!supabase || !user || !msg || msg.sender_id !== user.id) return;
+    const { error: err } = await supabase
+      .from('messages')
+      .update({
+        deleted_for_everyone: true,
+        deleted_at: new Date().toISOString(),
+        content: null,
+        media_path: null,
+        media_name: null,
+      })
+      .eq('id', msg.id)
+      .eq('sender_id', user.id);
+    if (err) return setError(err.message);
+
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msg.id
+          ? { ...m, deleted_for_everyone: true, content: null, media_path: null, media_name: null }
+          : m
+      )
+    );
+    setDeleteTarget(null);
+    await refreshAll(user.id);
+    showToast('Pesan dihapus untuk semua');
+  }
+
+  async function handleDeleteConversationForMe(convId) {
+    if (!supabase || !user || !convId) return;
+    const { error: err } = await supabase
+      .from('hidden_conversations')
+      .upsert(
+        { user_id: user.id, conversation_id: convId, hidden_at: new Date().toISOString() },
+        { onConflict: 'user_id,conversation_id' }
+      );
+    if (err) return setError(err.message);
+
+    setConversations((prev) => prev.filter((c) => c.id !== convId));
+    if (activeConvId === convId) {
+      setActiveConvId(null);
+      setMessages([]);
+      setMobilePane('list');
+    }
+    setDeleteTarget(null);
+    showToast('Chat dihapus untuk Anda');
+  }
+
+  async function handleDeleteConversationForEveryone(convId) {
+    if (!supabase || !user || !convId) return;
+    const { error: msgErr } = await supabase
+      .from('messages')
+      .update({
+        deleted_for_everyone: true,
+        deleted_at: new Date().toISOString(),
+        content: null,
+        media_path: null,
+        media_name: null,
+      })
+      .eq('conversation_id', convId);
+    if (msgErr) return setError(msgErr.message);
+
+    await supabase
+      .from('hidden_conversations')
+      .upsert(
+        { user_id: user.id, conversation_id: convId, hidden_at: new Date().toISOString() },
+        { onConflict: 'user_id,conversation_id' }
+      );
+
+    setConversations((prev) => prev.filter((c) => c.id !== convId));
+    if (activeConvId === convId) {
+      setActiveConvId(null);
+      setMessages([]);
+      setMobilePane('list');
+    }
+    setDeleteTarget(null);
+    showToast('Chat dihapus untuk semua');
   }
 
   async function handleUploadStory(e) {
     e.preventDefault();
-    if (!supabase || !user || !storyFile) return;
-
-    const ext = storyFile.name.includes('.')
-      ? `.${storyFile.name.split('.').pop().toLowerCase()}`
-      : '';
-    const storagePath = `stories/${user.id}/${Date.now()}${ext}`;
-    const mediaType = storyFile.type.startsWith('video/') ? 'video' : 'image';
-
-    const { error: upErr } = await supabase.storage
-      .from(MEDIA_BUCKET)
-      .upload(storagePath, storyFile, { contentType: storyFile.type, upsert: false });
-    if (upErr) {
-      setError(upErr.message);
+    if (!supabase || !user) return;
+    const captionTrim = storyCaption.trim();
+    if (!storyFile && !captionTrim) {
+      setError('Isi caption/teks atau pilih gambar/video untuk story.');
       return;
     }
 
-    const { error: insErr } = await supabase.from('stories').insert({
-      user_id: user.id,
-      media_path: storagePath,
-      media_type: mediaType,
-      caption: storyCaption.trim(),
-    });
-    if (insErr) {
-      setError(insErr.message);
-      return;
-    }
+    setError('');
+    setSubmitting(true);
+    try {
+      let storagePath = null;
+      let mediaType = 'text';
 
-    setStoryFile(null);
-    setStoryCaption('');
-    setShowStoryModal(false);
-    await refreshAll(user.id);
-    showToast('Story diposting (aktif 24 jam)');
+      if (storyFile) {
+        const ext = storyFile.name.includes('.')
+          ? `.${storyFile.name.split('.').pop().toLowerCase()}`
+          : '';
+        storagePath = `stories/${user.id}/${Date.now()}${ext}`;
+        mediaType = storyFile.type.startsWith('video/') ? 'video' : 'image';
+
+        const { error: upErr } = await supabase.storage
+          .from(MEDIA_BUCKET)
+          .upload(storagePath, storyFile, { contentType: storyFile.type, upsert: false });
+        if (upErr) throw upErr;
+      }
+
+      const { error: insErr } = await supabase.from('stories').insert({
+        user_id: user.id,
+        media_path: storagePath,
+        media_type: mediaType,
+        caption: captionTrim,
+        bg_class: storyBg,
+      });
+      if (insErr) throw insErr;
+
+      setStoryFile(null);
+      setStoryCaption('');
+      setShowStoryModal(false);
+      await refreshAll(user.id);
+      showToast('Story berhasil diposting');
+    } catch (err) {
+      setError(err.message || 'Gagal posting story');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   async function handleDeleteStory(storyId) {
@@ -615,38 +732,63 @@ export default function App() {
     await refreshAll(user.id);
   }
 
+  function onAvatarChange(e) {
+    const f = e.target.files?.[0] || null;
+    setAvatarFile(f);
+    if (f) setAvatarPreview(URL.createObjectURL(f));
+  }
+
   async function handleProfileSave(e) {
     e.preventDefault();
     if (!supabase || !user) return;
+    setError('');
+    setSubmitting(true);
 
-    const { data, error: upErr } = await supabase
-      .from('users')
-      .update({
-        username: profileForm.username.trim().toLowerCase(),
-        bio: profileForm.bio,
-      })
-      .eq('id', user.id)
-      .select('id, username, phone_number, bio, profile_picture')
-      .single();
+    try {
+      let avatarPath = user.profile_picture || null;
 
-    if (upErr) {
-      setError(upErr.message);
-      return;
-    }
-
-    if (profileForm.new_password) {
-      const { error: pwErr } = await supabase.auth.updateUser({
-        password: profileForm.new_password,
-      });
-      if (pwErr) {
-        setError(pwErr.message);
-        return;
+      if (avatarFile) {
+        const ext = avatarFile.name.includes('.')
+          ? `.${avatarFile.name.split('.').pop().toLowerCase()}`
+          : '.jpg';
+        avatarPath = `avatars/${user.id}-${Date.now()}${ext}`;
+        const { error: upErr } = await supabase.storage
+          .from(MEDIA_BUCKET)
+          .upload(avatarPath, avatarFile, {
+            contentType: avatarFile.type || 'image/jpeg',
+            upsert: true,
+          });
+        if (upErr) throw upErr;
       }
-    }
 
-    setUser((prev) => ({ ...prev, ...data }));
-    setProfileForm((prev) => ({ ...prev, current_password: '', new_password: '' }));
-    showToast('Profil tersimpan');
+      const cleanUsername = profileForm.username.trim().toLowerCase().replace(/^@/, '');
+      const { data, error: upErr } = await supabase
+        .from('users')
+        .update({
+          username: cleanUsername,
+          bio: profileForm.bio,
+          profile_picture: avatarPath,
+        })
+        .eq('id', user.id)
+        .select('id, username, phone_number, bio, profile_picture')
+        .single();
+      if (upErr) throw upErr;
+
+      if (profileForm.new_password) {
+        const { error: pwErr } = await supabase.auth.updateUser({ password: profileForm.new_password });
+        if (pwErr) throw pwErr;
+      }
+
+      setUser((prev) => ({ ...prev, ...data }));
+      setAvatarFile(null);
+      setAvatarPreview('');
+      setProfileForm((prev) => ({ ...prev, new_password: '' }));
+      showToast('Profil & foto bulat tersimpan');
+    } catch (err) {
+      setError(err.message || 'Gagal menyimpan profil');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   async function handleLogout() {
@@ -654,11 +796,12 @@ export default function App() {
     if (supabase) await supabase.auth.signOut().catch(() => {});
     setUser(null);
     setActiveConvId(null);
+    setMobilePane('list');
   }
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-dot-mint flex items-center justify-center font-bold">
+      <div className="min-h-dvh bg-dot-mint flex items-center justify-center font-bold px-4">
         Memuat EXCHAT...
       </div>
     );
@@ -666,8 +809,8 @@ export default function App() {
 
   if (!user) {
     return (
-      <div className="min-h-screen bg-dot-cream flex items-center justify-center p-4">
-        <div className="w-full max-w-md bg-white neo-card rounded-2xl p-6 space-y-4">
+      <div className="min-h-dvh bg-dot-cream flex items-center justify-center p-4 overflow-x-hidden">
+        <div className="w-full max-w-md bg-white neo-card rounded-2xl p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h1 className="text-2xl font-black tracking-tight">WANGCHAT</h1>
             <span className="text-xs font-bold px-2 py-1 rounded bg-emerald-300 border border-neutral-900">
@@ -676,6 +819,7 @@ export default function App() {
           </div>
           <div className="flex gap-2">
             <button
+              type="button"
               onClick={() => setAuthMode('login')}
               className={`flex-1 py-2 rounded-xl font-bold neo-btn ${
                 authMode === 'login' ? 'bg-amber-300' : 'bg-white'
@@ -684,78 +828,46 @@ export default function App() {
               Login
             </button>
             <button
+              type="button"
               onClick={() => setAuthMode('register')}
               className={`flex-1 py-2 rounded-xl font-bold neo-btn ${
                 authMode === 'register' ? 'bg-amber-300' : 'bg-white'
               }`}
             >
-              Register
+              Daftar
             </button>
           </div>
           {error && (
-            <div className="bg-rose-200 border-2 border-neutral-900 p-2 rounded-xl text-sm font-semibold">
+            <div className="bg-rose-200 border-2 border-neutral-900 p-2.5 rounded-xl text-sm font-semibold">
               {error}
+            </div>
+          )}
+          {infoMsg && (
+            <div className="bg-emerald-200 border-2 border-neutral-900 p-2.5 rounded-xl text-sm font-semibold">
+              {infoMsg}
             </div>
           )}
           <form onSubmit={handleAuthSubmit} className="space-y-3">
             {authMode === 'login' ? (
               <>
-                <input
-                  name="email"
-                  type="email"
-                  placeholder="Email terdaftar"
-                  className="w-full neo-card rounded-xl px-3 py-2"
-                  required
-                />
-                <input
-                  name="password"
-                  type="password"
-                  placeholder="Password"
-                  className="w-full neo-card rounded-xl px-3 py-2"
-                  required
-                />
+                <input name="email" type="email" placeholder="Email terdaftar" className="w-full neo-card rounded-xl px-3 py-2.5" required />
+                <input name="password" type="password" placeholder="Password" className="w-full neo-card rounded-xl px-3 py-2.5" required />
               </>
             ) : (
               <>
-                <input
-                  name="email"
-                  type="email"
-                  placeholder="Email aktif"
-                  className="w-full neo-card rounded-xl px-3 py-2"
-                  required
-                />
-                <input
-                  name="username"
-                  placeholder="Username unik (huruf kecil)"
-                  className="w-full neo-card rounded-xl px-3 py-2"
-                  required
-                />
-                <input
-                  name="phone_number"
-                  placeholder="Nomor telepon (opsional)"
-                  className="w-full neo-card rounded-xl px-3 py-2"
-                />
-                <input
-                  name="password"
-                  type="password"
-                  placeholder="Password (min 8 karakter)"
-                  className="w-full neo-card rounded-xl px-3 py-2"
-                  required
-                />
-                <input
-                  name="confirm_password"
-                  type="password"
-                  placeholder="Konfirmasi password"
-                  className="w-full neo-card rounded-xl px-3 py-2"
-                  required
-                />
+                <input name="email" type="email" placeholder="Email aktif" className="w-full neo-card rounded-xl px-3 py-2.5" required />
+                <input name="username" placeholder="Username unik" className="w-full neo-card rounded-xl px-3 py-2.5" required />
+                <input name="phone_number" placeholder="Nomor telepon (opsional)" className="w-full neo-card rounded-xl px-3 py-2.5" />
+                <input name="password" type="password" placeholder="Password (min 8 karakter)" className="w-full neo-card rounded-xl px-3 py-2.5" required />
+                <input name="confirm_password" type="password" placeholder="Konfirmasi password" className="w-full neo-card rounded-xl px-3 py-2.5" required />
               </>
             )}
             <button
               type="submit"
-              className="w-full neo-btn bg-pink-500 text-white py-2.5 rounded-xl font-black"
+              disabled={submitting}
+              className="w-full neo-btn bg-pink-500 text-white py-2.5 rounded-xl font-black disabled:opacity-60"
             >
-              {authMode === 'login' ? 'Masuk ke WANGCHAT' : 'Daftar Akun'}
+              {submitting ? 'Memproses...' : authMode === 'login' ? 'Masuk ke WANGCHAT' : 'Daftar Akun'}
             </button>
           </form>
           <button
@@ -771,6 +883,7 @@ export default function App() {
   }
 
   const activeConv = conversations.find((c) => c.id === activeConvId);
+  const visibleMessages = messages.filter((m) => !hiddenMessageIds.includes(m.id));
   const bgClass =
     tab === 'profile' || tab === 'settings'
       ? 'bg-dot-rose'
@@ -779,71 +892,173 @@ export default function App() {
         : 'bg-dot-mint';
 
   return (
-    <div className={`min-h-screen ${bgClass} flex flex-col`}>
+    <div className={`min-h-dvh ${bgClass} flex flex-col overflow-x-hidden pb-16 md:pb-0`}>
       {toast && (
-        <div className="fixed top-4 right-4 z-50 bg-amber-300 neo-card px-4 py-2 rounded-xl font-bold text-sm">
+        <div className="fixed top-16 right-3 z-50 bg-amber-300 neo-card px-3.5 py-2 rounded-xl font-bold text-xs">
           {toast}
         </div>
       )}
 
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b-2 border-neutral-900 px-4 py-3 flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <span className="font-black text-xl">WANGCHAT</span>
-          <span className="text-xs font-bold px-2 py-0.5 rounded bg-emerald-300 border border-neutral-900">
-            @{user.username}
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <button onClick={() => setTab('home')} className="neo-btn bg-amber-200 px-3 py-1 rounded-lg text-xs font-bold">
-            Home
-          </button>
-          <button onClick={() => setTab('chat')} className="neo-btn bg-emerald-300 px-3 py-1 rounded-lg text-xs font-bold">
-            Chat
-          </button>
-          <button onClick={() => setTab('story')} className="neo-btn bg-sky-200 px-3 py-1 rounded-lg text-xs font-bold">
-            Story
-          </button>
-          <button onClick={() => setTab('profile')} className="neo-btn bg-pink-200 px-3 py-1 rounded-lg text-xs font-bold">
-            Profile
-          </button>
-          <button onClick={() => setTab('settings')} className="neo-btn bg-white px-3 py-1 rounded-lg text-xs font-bold">
-            Settings
-          </button>
-          <button onClick={handleLogout} className="neo-btn bg-rose-500 text-white px-3 py-1 rounded-lg text-xs font-bold">
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b-2 border-neutral-900 px-3 py-2.5 flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            setTab('profile');
+            setMobilePane('room');
+          }}
+          className="flex items-center gap-2 min-w-0 text-left"
+        >
+          <AvatarCircle src={user.profile_picture} name={user.username} size="w-9 h-9" />
+          <div className="min-w-0">
+            <div className="font-black text-base leading-none truncate">WANGCHAT</div>
+            <div className="text-[11px] font-bold text-neutral-600 truncate">@{user.username}</div>
+          </div>
+        </button>
+
+        <div className="hidden md:flex items-center gap-1.5">
+          {['home', 'chat', 'contacts', 'profile', 'settings'].map((t) => (
+            <button
+              key={t}
+              type="button"
+              onClick={() => setTab(t)}
+              className={`neo-btn px-3 py-1 rounded-lg text-xs font-bold capitalize ${
+                tab === t ? 'bg-emerald-300' : 'bg-white'
+              }`}
+            >
+              {t === 'contacts' ? 'Kontak' : t}
+            </button>
+          ))}
+          <button type="button" onClick={handleLogout} className="neo-btn bg-rose-500 text-white px-3 py-1 rounded-lg text-xs font-bold">
             Logout
           </button>
         </div>
+
+        <button
+          type="button"
+          onClick={handleLogout}
+          className="md:hidden neo-btn bg-rose-500 text-white px-2.5 py-1.5 rounded-lg text-xs font-bold shrink-0"
+        >
+          Keluar
+        </button>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto p-4 grid grid-cols-1 md:grid-cols-12 gap-4">
-        <section className="md:col-span-4 bg-white neo-card rounded-2xl p-4 flex flex-col gap-3">
-          <StoryBar
-            currentUser={user}
-            stories={stories}
-            onOpenUpload={() => setShowStoryModal(true)}
-            onOpenStory={(group) => setActiveStoryGroup(group)}
-          />
+      {error && (
+        <div className="mx-3 mt-2 bg-rose-200 border-2 border-neutral-900 px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError('')}>✕</button>
+        </div>
+      )}
 
-          <input
-            value={searchQuery}
-            onChange={(e) => handleSearch(e.target.value)}
-            placeholder="Cari username untuk mulai chat..."
-            className="w-full neo-card rounded-xl px-3 py-2 text-sm"
-          />
+      <main className="flex-1 max-w-6xl w-full mx-auto p-3 grid grid-cols-1 md:grid-cols-12 gap-3">
+        <section
+          className={`md:col-span-4 bg-white neo-card rounded-2xl p-3 flex flex-col gap-3 ${
+            mobilePane === 'room' && tab === 'chat' ? 'hidden md:flex' : 'flex'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex-1 min-w-0">
+              <StoryBar
+                currentUser={user}
+                stories={stories}
+                onOpenUpload={() => setShowStoryModal(true)}
+                onOpenStory={(group) => setActiveStoryGroup(group)}
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowStoryModal(true)}
+              className="neo-btn bg-amber-300 px-2.5 py-2 rounded-xl text-xs font-black shrink-0"
+            >
+              + Story
+            </button>
+          </div>
 
-          {searchResults.length > 0 && (
-            <div className="space-y-1.5 bg-amber-50 p-2 rounded-xl border-2 border-neutral-900">
-              {searchResults.map((u) => (
-                <div key={u.id} className="flex items-center justify-between text-sm">
-                  <span className="font-bold">@{u.username}</span>
-                  <button
-                    onClick={() => startChatWith(u.id)}
-                    className="neo-btn bg-emerald-400 px-2.5 py-1 rounded-lg text-xs font-bold"
-                  >
-                    Chat
-                  </button>
-                </div>
-              ))}
+          <div className="flex gap-1.5">
+            <input
+              value={searchQuery}
+              onChange={(e) => handleSearch(e.target.value)}
+              onFocus={() => handleSearch(searchQuery)}
+              placeholder="Cari username / no HP..."
+              className="flex-1 min-w-0 neo-card rounded-xl px-3 py-2 text-sm"
+            />
+            <button
+              type="button"
+              onClick={() => handleSearch(searchQuery)}
+              className="neo-btn bg-emerald-300 px-3 py-2 rounded-xl text-xs font-black shrink-0"
+            >
+              Cari
+            </button>
+          </div>
+
+          {searching && <div className="text-xs font-semibold text-neutral-600">Mencari...</div>}
+
+          {(searchResults.length > 0 || searchQuery.trim()) && !searching && (
+            <div className="space-y-1.5 bg-amber-50 p-2.5 rounded-xl border-2 border-neutral-900 max-h-52 overflow-y-auto">
+              {searchResults.length === 0 ? (
+                <div className="text-xs text-neutral-600">Pengguna tidak ditemukan.</div>
+              ) : (
+                searchResults.map((u) => (
+                  <div key={u.id} className="flex items-center justify-between gap-2 text-sm py-1">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AvatarCircle src={u.profile_picture} name={u.username} size="w-8 h-8" />
+                      <div className="min-w-0">
+                        <div className="font-bold truncate">@{u.username}</div>
+                        {u.phone_number && <div className="text-[11px] text-neutral-600 truncate">{u.phone_number}</div>}
+                      </div>
+                    </div>
+                    <div className="flex gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => addContactLocal(u)}
+                        className="neo-btn bg-amber-200 px-2 py-1 rounded-lg text-xs font-bold"
+                      >
+                        + Kontak
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => startChatWith(u.id)}
+                        className="neo-btn bg-emerald-400 px-2.5 py-1 rounded-lg text-xs font-bold"
+                      >
+                        Chat
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {tab === 'contacts' && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h2 className="font-black text-sm">Kontak Tersimpan</h2>
+                <button
+                  type="button"
+                  onClick={() => handleSearch('')}
+                  className="text-xs font-bold underline"
+                >
+                  Tampilkan semua user
+                </button>
+              </div>
+              {contacts.length === 0 ? (
+                <p className="text-xs text-neutral-600">Belum ada kontak. Cari username lalu klik + Kontak.</p>
+              ) : (
+                contacts.map((c) => (
+                  <div key={c.id} className="flex items-center justify-between p-2 rounded-xl border-2 border-neutral-900 bg-neutral-50">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <AvatarCircle src={c.profile_picture} name={c.username} size="w-8 h-8" />
+                      <span className="font-bold text-sm truncate">@{c.username}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => startChatWith(c.id)}
+                      className="neo-btn bg-emerald-300 px-2.5 py-1 rounded-lg text-xs font-bold"
+                    >
+                      Chat
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
           )}
 
@@ -855,7 +1070,7 @@ export default function App() {
               ) : (
                 notifications.slice(0, 6).map((n) => (
                   <div key={n.id} className="p-2 rounded-xl border border-neutral-900 bg-neutral-50 text-xs">
-                    <span className="font-bold">pesan:</span> {n.preview}
+                    <span className="font-bold">Pesan:</span> {n.preview}
                   </div>
                 ))
               )}
@@ -865,32 +1080,32 @@ export default function App() {
           <div className="flex-1 overflow-y-auto space-y-2">
             {conversations.length === 0 ? (
               <div className="neo-card rounded-xl p-4 text-center text-sm font-semibold bg-neutral-50">
-                Belum ada chat. Cari username di atas untuk memulai.
+                Belum ada chat. Cari username atau tekan Cari untuk mulai.
               </div>
             ) : (
               conversations.map((c) => (
                 <button
                   key={c.id}
+                  type="button"
                   onClick={() => openConversation(c.id)}
-                  className={`w-full text-left p-3 rounded-xl neo-card flex items-center justify-between ${
+                  className={`w-full text-left p-2.5 rounded-xl neo-card flex items-center justify-between gap-2 ${
                     c.id === activeConvId ? 'bg-emerald-200' : 'bg-white'
                   }`}
                 >
-                  <div>
-                    <div className="font-black text-sm flex items-center gap-2">
-                      {c.peer_username}
-                      <span
-                        className={`w-2.5 h-2.5 rounded-full ${
-                          c.peer_online ? 'bg-emerald-500' : 'bg-neutral-400'
-                        }`}
-                      />
-                    </div>
-                    <div className="text-xs text-neutral-700 truncate max-w-[180px]">
-                      {c.last_content || 'Belum ada pesan'}
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <AvatarCircle src={c.peer_avatar} name={c.peer_username} size="w-10 h-10" />
+                    <div className="min-w-0">
+                      <div className="font-black text-sm flex items-center gap-1.5 truncate">
+                        {c.peer_username}
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${c.peer_online ? 'bg-emerald-500' : 'bg-neutral-400'}`} />
+                      </div>
+                      <div className="text-xs text-neutral-700 truncate">
+                        {c.last_content || 'Belum ada pesan'}
+                      </div>
                     </div>
                   </div>
                   {c.unread_count > 0 && (
-                    <span className="bg-pink-500 text-white text-xs font-black px-2 py-0.5 rounded-full border border-neutral-900">
+                    <span className="bg-pink-500 text-white text-xs font-black px-2 py-0.5 rounded-full border border-neutral-900 shrink-0">
                       {c.unread_count}
                     </span>
                   )}
@@ -900,12 +1115,30 @@ export default function App() {
           </div>
         </section>
 
-        <section className="md:col-span-8 bg-white neo-card rounded-2xl p-4 flex flex-col min-h-[70vh]">
+        <section
+          className={`md:col-span-8 bg-white neo-card rounded-2xl p-3.5 flex flex-col min-h-[68dvh] ${
+            mobilePane === 'list' && tab === 'chat' ? 'hidden md:flex' : 'flex'
+          }`}
+        >
           {tab === 'profile' || tab === 'settings' ? (
-            <form onSubmit={handleProfileSave} className="space-y-3 max-w-md">
+            <form onSubmit={handleProfileSave} className="space-y-3 max-w-md w-full">
               <h2 className="font-black text-lg">
                 {tab === 'profile' ? 'Profil Pengguna' : 'Pengaturan Akun'}
               </h2>
+
+              <div className="flex items-center gap-3">
+                <AvatarCircle
+                  src={avatarPreview || user.profile_picture}
+                  name={user.username}
+                  size="w-20 h-20"
+                  textSize="text-xl"
+                />
+                <label className="neo-btn bg-amber-200 px-3 py-2 rounded-xl text-xs font-black cursor-pointer">
+                  Pilih Foto Bulat
+                  <input type="file" accept="image/*" onChange={onAvatarChange} className="hidden" />
+                </label>
+              </div>
+
               <div className="text-xs font-semibold text-neutral-600">
                 Nomor Telepon: {user.phone_number || '-'}
               </div>
@@ -928,8 +1161,12 @@ export default function App() {
                 className="w-full neo-card rounded-xl px-3 py-2"
                 placeholder="Password baru (opsional)"
               />
-              <button className="neo-btn bg-emerald-400 px-4 py-2 rounded-xl font-black">
-                Simpan Perubahan
+              <button
+                type="submit"
+                disabled={submitting}
+                className="neo-btn bg-emerald-400 px-4 py-2 rounded-xl font-black disabled:opacity-60"
+              >
+                {submitting ? 'Menyimpan...' : 'Simpan Perubahan'}
               </button>
             </form>
           ) : !activeConv ? (
@@ -937,57 +1174,84 @@ export default function App() {
               <div>
                 <h2 className="font-black text-xl">Pilih percakapan</h2>
                 <p className="text-sm text-neutral-600 mt-1">
-                  Kirim 1 pesan untuk membuka akses Private Story dua arah secara otomatis.
+                  Cari username lalu klik Chat untuk memulai percakapan.
                 </p>
               </div>
             </div>
           ) : (
             <>
-              <div className="pb-3 mb-3 border-b-2 border-neutral-900 flex items-center justify-between">
-                <div>
-                  <div className="font-black">{activeConv.peer_username}</div>
-                  <div className="text-xs text-neutral-600">
-                    {activeConv.peer_online
-                      ? 'Online'
-                      : activeConv.peer_last_seen
-                        ? `Terakhir dilihat ${new Date(activeConv.peer_last_seen).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}`
-                        : 'Offline'}
+              <div className="pb-2.5 mb-2.5 border-b-2 border-neutral-900 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setMobilePane('list')}
+                    className="md:hidden neo-btn bg-white px-2.5 py-1 rounded-lg text-xs font-black"
+                  >
+                    ←
+                  </button>
+                  <AvatarCircle src={activeConv.peer_avatar} name={activeConv.peer_username} size="w-9 h-9" />
+                  <div className="min-w-0">
+                    <div className="font-black truncate">{activeConv.peer_username}</div>
+                    <div className="text-xs text-neutral-600">
+                      {activeConv.peer_online ? 'Online' : 'Offline'}
+                    </div>
                   </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget({ type: 'conversation', convId: activeConv.id })}
+                  className="neo-btn bg-rose-200 px-2.5 py-1 rounded-lg text-xs font-black shrink-0"
+                >
+                  Hapus
+                </button>
               </div>
 
               <div className="flex-1 overflow-y-auto space-y-2.5 bg-dot-mint p-3 rounded-xl border-2 border-neutral-900">
-                {messages.map((m) => {
+                {visibleMessages.map((m) => {
                   const mine = m.sender_id === user.id;
                   const url = getStorageUrl(m.media_path);
                   return (
                     <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
                       <div
-                        className={`max-w-[75%] neo-card rounded-2xl px-3.5 py-2 text-sm ${
+                        className={`max-w-[82%] neo-card rounded-2xl px-3.5 py-2 text-sm ${
                           mine ? 'bg-emerald-300' : 'bg-white'
                         }`}
                       >
-                        {m.message_type === 'image' && url && (
-                          <img src={url} alt={m.media_name || 'img'} className="rounded-lg max-h-60 mb-1" />
-                        )}
-                        {m.message_type === 'video' && url && (
-                          <video src={url} controls className="rounded-lg max-h-60 mb-1" />
-                        )}
-                        {m.message_type === 'file' && url && (
-                          <a href={url} download={m.media_name} className="underline font-bold block mb-1">
-                            {m.media_name || 'Unduh file'}
-                          </a>
-                        )}
-                        {m.content && <p>{m.content}</p>}
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            {m.deleted_for_everyone ? (
+                              <p className="italic text-neutral-600">Pesan ini telah dihapus</p>
+                            ) : (
+                              <>
+                                {m.message_type === 'image' && url && (
+                                  <img src={url} alt={m.media_name || 'img'} className="rounded-lg max-h-60 mb-1" />
+                                )}
+                                {m.message_type === 'video' && url && (
+                                  <video src={url} controls className="rounded-lg max-h-60 mb-1" />
+                                )}
+                                {m.message_type === 'file' && url && (
+                                  <a href={url} download={m.media_name} className="underline font-bold block mb-1">
+                                    {m.media_name || 'Unduh file'}
+                                  </a>
+                                )}
+                                {m.content && <p className="break-words">{m.content}</p>}
+                              </>
+                            )}
+                          </div>
+                          {!m.deleted_for_everyone && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget({ type: 'message', msg: m })}
+                              className="text-xs font-black px-1 leading-none opacity-75 hover:opacity-100"
+                              aria-label="Opsi pesan"
+                            >
+                              ⋯
+                            </button>
+                          )}
+                        </div>
                         <div className="text-[10px] text-right mt-1 font-bold">
-                          {new Date(m.created_at).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                          })}
-                          {mine && (m.read_at ? ' ✓✓' : ' ✓')}
+                          {new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          {mine && !m.deleted_for_everyone && (m.read_at ? ' ✓✓' : ' ✓')}
                         </div>
                       </div>
                     </div>
@@ -996,7 +1260,7 @@ export default function App() {
               </div>
 
               {showEmoji && (
-                <div className="flex gap-2 mt-2">
+                <div className="flex flex-wrap gap-2 mt-2">
                   {EMOJIS.map((em) => (
                     <button key={em} type="button" onClick={() => setText((t) => t + em)} className="text-xl">
                       {em}
@@ -1005,15 +1269,11 @@ export default function App() {
                 </div>
               )}
 
-              <form onSubmit={handleSendMessage} className="mt-3 flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowEmoji((v) => !v)}
-                  className="neo-btn bg-amber-200 px-3 py-2 rounded-xl font-bold"
-                >
+              <form onSubmit={handleSendMessage} className="mt-2.5 flex items-center gap-1.5">
+                <button type="button" onClick={() => setShowEmoji((v) => !v)} className="neo-btn bg-amber-200 px-2.5 py-2 rounded-xl font-bold">
                   😊
                 </button>
-                <label className="neo-btn bg-white px-3 py-2 rounded-xl font-bold cursor-pointer">
+                <label className="neo-btn bg-white px-2.5 py-2 rounded-xl font-bold cursor-pointer">
                   📎
                   <input type="file" className="hidden" onChange={(e) => setFile(e.target.files?.[0] || null)} />
                 </label>
@@ -1021,9 +1281,9 @@ export default function App() {
                   value={text}
                   onChange={(e) => setText(e.target.value)}
                   placeholder={file ? `File: ${file.name}` : 'Ketik pesan...'}
-                  className="flex-1 neo-card rounded-xl px-3 py-2 text-sm"
+                  className="flex-1 min-w-0 neo-card rounded-xl px-3 py-2 text-sm"
                 />
-                <button type="submit" className="neo-btn bg-emerald-400 px-4 py-2 rounded-xl font-black">
+                <button type="submit" className="neo-btn bg-emerald-400 px-3.5 py-2 rounded-xl font-black shrink-0">
                   Kirim
                 </button>
               </form>
@@ -1032,32 +1292,150 @@ export default function App() {
         </section>
       </main>
 
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t-2 border-neutral-900 grid grid-cols-5 py-1.5 px-1 text-[11px] font-black">
+        <button type="button" onClick={() => setTab('home')} className={`py-1 rounded-lg ${tab === 'home' ? 'bg-amber-300' : ''}`}>
+          Home
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setTab('chat');
+            setMobilePane('list');
+          }}
+          className={`py-1 rounded-lg ${tab === 'chat' ? 'bg-emerald-300' : ''}`}
+        >
+          Chat
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setTab('contacts');
+            setMobilePane('list');
+            handleSearch('');
+          }}
+          className={`py-1 rounded-lg ${tab === 'contacts' ? 'bg-sky-200' : ''}`}
+        >
+          Kontak
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setTab('profile');
+            setMobilePane('room');
+          }}
+          className={`py-1 rounded-lg ${tab === 'profile' ? 'bg-pink-200' : ''}`}
+        >
+          Profil
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setTab('settings');
+            setMobilePane('room');
+          }}
+          className={`py-1 rounded-lg ${tab === 'settings' ? 'bg-neutral-200' : ''}`}
+        >
+          Setelan
+        </button>
+      </nav>
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-3">
+          <div className="bg-white neo-card rounded-2xl p-4 w-full max-w-sm space-y-2.5">
+            <h3 className="font-black text-base">
+              {deleteTarget.type === 'conversation' ? 'Hapus Percakapan?' : 'Hapus Pesan?'}
+            </h3>
+
+            <button
+              type="button"
+              onClick={() =>
+                deleteTarget.type === 'conversation'
+                  ? handleDeleteConversationForMe(deleteTarget.convId)
+                  : handleDeleteMessageForMe(deleteTarget.msg)
+              }
+              className="w-full neo-btn bg-amber-200 py-2.5 rounded-xl font-black text-sm"
+            >
+              Hapus untuk saya
+            </button>
+
+            {(deleteTarget.type === 'conversation' || deleteTarget.msg?.sender_id === user.id) && (
+              <button
+                type="button"
+                onClick={() =>
+                  deleteTarget.type === 'conversation'
+                    ? handleDeleteConversationForEveryone(deleteTarget.convId)
+                    : handleDeleteMessageForEveryone(deleteTarget.msg)
+                }
+                className="w-full neo-btn bg-rose-500 text-white py-2.5 rounded-xl font-black text-sm"
+              >
+                Hapus untuk semua
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setDeleteTarget(null)}
+              className="w-full neo-btn bg-white py-2 rounded-xl font-bold text-sm"
+            >
+              Batal
+            </button>
+          </div>
+        </div>
+      )}
+
       {showStoryModal && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <form onSubmit={handleUploadStory} className="bg-white neo-card rounded-2xl p-5 w-full max-w-sm space-y-3">
-            <h3 className="font-black text-lg">Upload Private Story</h3>
+            <h3 className="font-black text-lg">Buat Story (Teks / Media)</h3>
+            <textarea
+              value={storyCaption}
+              onChange={(e) => setStoryCaption(e.target.value)}
+              placeholder="Tulis caption atau status teks saja..."
+              rows={3}
+              className="w-full neo-card rounded-xl px-3 py-2 text-sm"
+            />
+            <div className="flex gap-2">
+              {[
+                { cls: 'bg-amber-200', label: 'Kuning' },
+                { cls: 'bg-emerald-200', label: 'Mint' },
+                { cls: 'bg-pink-200', label: 'Pink' },
+                { cls: 'bg-sky-200', label: 'Biru' },
+              ].map((b) => (
+                <button
+                  key={b.cls}
+                  type="button"
+                  onClick={() => setStoryBg(b.cls)}
+                  className={`flex-1 py-1.5 rounded-lg border-2 border-neutral-900 text-[11px] font-bold ${b.cls} ${
+                    storyBg === b.cls ? 'ring-2 ring-neutral-900' : ''
+                  }`}
+                >
+                  {b.label}
+                </button>
+              ))}
+            </div>
             <input
               type="file"
               accept="image/*,video/*"
               onChange={(e) => setStoryFile(e.target.files?.[0] || null)}
-              required
-            />
-            <input
-              value={storyCaption}
-              onChange={(e) => setStoryCaption(e.target.value)}
-              placeholder="Caption (opsional)"
-              className="w-full neo-card rounded-xl px-3 py-2 text-sm"
+              className="w-full text-xs"
             />
             <div className="flex gap-2 justify-end">
               <button
                 type="button"
-                onClick={() => setShowStoryModal(false)}
+                onClick={() => {
+                  setStoryFile(null);
+                  setShowStoryModal(false);
+                }}
                 className="neo-btn bg-white px-3 py-1.5 rounded-xl text-sm font-bold"
               >
                 Batal
               </button>
-              <button type="submit" className="neo-btn bg-pink-500 text-white px-4 py-1.5 rounded-xl text-sm font-bold">
-                Posting
+              <button
+                type="submit"
+                disabled={submitting}
+                className="neo-btn bg-pink-500 text-white px-4 py-1.5 rounded-xl text-sm font-bold disabled:opacity-60"
+              >
+                {submitting ? 'Posting...' : 'Posting'}
               </button>
             </div>
           </form>
