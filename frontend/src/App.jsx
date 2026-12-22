@@ -5,7 +5,9 @@ import StoryBar from './components/StoryBar';
 import StoryViewer from './components/StoryViewer';
 
 const EMOJIS = ['😀', '😂', '🔥', '❤️', '👍', '🙏', '✨', '😎'];
-const MEDIA_BUCKET = import.meta.env.VITE_SUPABASE_STORAGE_BUCKET || 'exchat-media';
+const ENV_BUCKET = import.meta.env.VITE_SUPABASE_STORAGE_BUCKET || 'exchat-media';
+const CANDIDATE_BUCKETS = [...new Set([ENV_BUCKET, 'exchat-media', 'EXCHAT-MEDIA'].filter(Boolean))];
+const MEDIA_BUCKET = CANDIDATE_BUCKETS[0] || 'exchat-media';
 
 function mapAuthUser(authUser, profile = null) {
   if (!authUser) return null;
@@ -26,14 +28,38 @@ function mapAuthUser(authUser, profile = null) {
   };
 }
 
+function normalizeStoragePath(rawValue, bucketName) {
+  if (!rawValue) return '';
+  let clean = String(rawValue).trim();
+  if (!clean) return '';
+
+  if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    return clean;
+  }
+
+  clean = clean.replace(/^\/+/, '');
+  const prefixA = `${bucketName}/`;
+  const prefixB = `public/${bucketName}/`;
+  const prefixC = `object/public/${bucketName}/`;
+  if (clean.startsWith(prefixC)) clean = clean.slice(prefixC.length);
+  if (clean.startsWith(prefixB)) clean = clean.slice(prefixB.length);
+  if (clean.startsWith(prefixA)) clean = clean.slice(prefixA.length);
+  return clean;
+}
+
 function getStorageUrl(path) {
   if (!path) return '';
   const raw = String(path).trim();
   if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
   if (!supabase) return '';
-  const cleanPath = raw.replace(/^\/+/, '');
-  const { data } = supabase.storage.from(MEDIA_BUCKET).getPublicUrl(cleanPath);
-  return data?.publicUrl || '';
+
+  for (const bucket of CANDIDATE_BUCKETS) {
+    const cleanPath = normalizeStoragePath(raw, bucket);
+    if (!cleanPath) continue;
+    const { data } = supabase.storage.from(bucket).getPublicUrl(cleanPath);
+    if (data?.publicUrl) return data.publicUrl;
+  }
+  return '';
 }
 
 function AvatarCircle({ src, name, size = 'w-10 h-10', textSize = 'text-xs' }) {
@@ -314,11 +340,17 @@ export default function App() {
   async function fetchStories(currentUserId = user?.id, mutualIds = mutualContactIds) {
     if (!supabase || !currentUserId) return [];
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const { data } = await supabase
+
+    const { data, error: stErr } = await supabase
       .from('stories')
       .select('id, user_id, media_path, media_type, caption, bg_class, created_at')
       .gte('created_at', since)
       .order('created_at', { ascending: false });
+
+    if (stErr) {
+      setError(`Gagal memuat story: ${stErr.message}`);
+      return [];
+    }
 
     const allowedOwners = new Set([currentUserId, ...(mutualIds || [])]);
     const rows = (data || []).filter((r) => allowedOwners.has(r.user_id));
@@ -340,10 +372,11 @@ export default function App() {
           items: [],
         });
       }
+      const cleanPath = s.media_path ? normalizeStoragePath(s.media_path, MEDIA_BUCKET) : '';
       grouped.get(s.user_id).items.push({
         ...s,
-        created_at: s.created_at || new Date().toISOString(),
-        media_url: s.media_path ? getStorageUrl(s.media_path) : '',
+        media_path: cleanPath || null,
+        media_url: cleanPath ? getStorageUrl(cleanPath) : '',
       });
     }
     return [...grouped.values()];
@@ -830,7 +863,8 @@ export default function App() {
     if (!supabase || !user || !msg || msg.sender_id !== user.id) return;
 
     if (msg.media_path) {
-      await supabase.storage.from(MEDIA_BUCKET).remove([msg.media_path]).catch(() => {});
+      const cleanPath = normalizeStoragePath(msg.media_path, MEDIA_BUCKET);
+      await supabase.storage.from(MEDIA_BUCKET).remove([cleanPath]).catch(() => {});
     }
 
     const { error: err } = await supabase
@@ -889,31 +923,34 @@ export default function App() {
 
     setError('');
     setSubmitting(true);
+    let uploadedPath = null;
+
     try {
-      let storagePath = null;
       let mediaType = 'text';
 
       if (storyFile) {
-        const ext = storyFile.name.includes('.')
-          ? `.${storyFile.name.split('.').pop().toLowerCase()}`
-          : '';
-        storagePath = `stories/${user.id}/${Date.now()}${ext}`;
+        const safeName = storyFile.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+        uploadedPath = `stories/${user.id}/${Date.now()}-${safeName}`;
         mediaType = storyFile.type.startsWith('video/') ? 'video' : 'image';
 
         const { error: upErr } = await supabase.storage
           .from(MEDIA_BUCKET)
-          .upload(storagePath, storyFile, { contentType: storyFile.type, upsert: false });
-        if (upErr) throw upErr;
+          .upload(uploadedPath, storyFile, {
+            contentType: storyFile.type || 'application/octet-stream',
+            upsert: false,
+          });
+        if (upErr) throw new Error(`Upload storage gagal (${MEDIA_BUCKET}): ${upErr.message}`);
       }
 
       const { error: insErr } = await supabase.from('stories').insert({
         user_id: user.id,
-        media_path: storagePath,
+        media_path: uploadedPath,
         media_type: mediaType,
         caption: captionTrim,
         bg_class: storyBg,
+        created_at: new Date().toISOString(),
       });
-      if (insErr) throw insErr;
+      if (insErr) throw new Error(`Simpan story gagal: ${insErr.message}`);
 
       setStoryFile(null);
       setStoryCaption('');
@@ -921,6 +958,9 @@ export default function App() {
       await refreshAll(user.id);
       showToast('Story berhasil diposting');
     } catch (err) {
+      if (uploadedPath) {
+        await supabase.storage.from(MEDIA_BUCKET).remove([uploadedPath]).catch(() => {});
+      }
       setError(err.message || 'Gagal posting story');
     } finally {
       setSubmitting(false);
@@ -932,20 +972,29 @@ export default function App() {
     const story = typeof storyOrId === 'object' ? storyOrId : { id: storyOrId };
     if (!story?.id) return;
 
+    setError('');
+
     if (story.media_path) {
-      const cleanPath = String(story.media_path).replace(/^\/+/, '');
+      const cleanPath = normalizeStoragePath(story.media_path, MEDIA_BUCKET);
       await supabase.storage.from(MEDIA_BUCKET).remove([cleanPath]).catch(() => {});
     }
 
-    const { error: delErr } = await supabase
+    const { data: deletedRows, error: delErr } = await supabase
       .from('stories')
       .delete()
       .eq('id', story.id)
-      .eq('user_id', user.id);
+      .eq('user_id', user.id)
+      .select('id');
 
     if (delErr) {
-      setError(delErr.message || 'Gagal menghapus story');
+      setError(`Hapus story gagal: ${delErr.message}`);
       showToast('Gagal menghapus story');
+      return;
+    }
+
+    if (!deletedRows || deletedRows.length === 0) {
+      setError('Story tidak terhapus (cek policy RLS delete atau kepemilikan user_id).');
+      showToast('Story tidak terhapus');
       return;
     }
 
