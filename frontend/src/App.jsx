@@ -468,6 +468,50 @@ export default function App() {
     };
   }, [user, activeConvId]);
 
+  useEffect(() => {
+    if (!supabase || !user?.id || !activeConvId) return;
+
+    const channel = supabase
+      .channel(`room-messages-${activeConvId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'messages',
+          filter: `conversation_id=eq.${activeConvId}`,
+        },
+        (payload) => {
+          const updated = payload.new;
+          if (!updated?.id) return;
+          setMessages((prev) =>
+            prev.map((m) => (m.id === updated.id ? { ...m, ...updated } : m))
+          );
+          fetchConversations(user.id).then(setConversations).catch(() => {});
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'DELETE',
+          schema: 'public',
+          table: 'messages',
+          filter: `conversation_id=eq.${activeConvId}`,
+        },
+        (payload) => {
+          const deletedId = payload.old?.id;
+          if (!deletedId) return;
+          setMessages((prev) => prev.filter((m) => m.id !== deletedId));
+          fetchConversations(user.id).then(setConversations).catch(() => {});
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [user?.id, activeConvId]);
+
   async function openConversation(convId) {
     if (!supabase || !user) return;
     setActiveConvId(convId);
@@ -590,7 +634,10 @@ export default function App() {
     } else {
       const { error: insErr } = await supabase
         .from('contacts')
-        .upsert({ user_id: user.id, contact_user_id: targetUser.id }, { onConflict: 'user_id,contact_user_id' });
+        .upsert(
+          { user_id: user.id, contact_user_id: targetUser.id },
+          { onConflict: 'user_id,contact_user_id' }
+        );
       if (insErr) return setError(insErr.message);
       showToast(`@${targetUser.username} disimpan ke kontak`);
     }
@@ -767,7 +814,7 @@ export default function App() {
   }
 
   async function handleDeleteMessageForMe(msg) {
-    if (!supabase || !user || !msg) return;
+    if (!supabase || !user || !msg || msg.sender_id !== user.id) return;
     const { error: err } = await supabase
       .from('hidden_messages')
       .upsert({ user_id: user.id, message_id: msg.id }, { onConflict: 'user_id,message_id' });
@@ -779,6 +826,11 @@ export default function App() {
 
   async function handleDeleteMessageForEveryone(msg) {
     if (!supabase || !user || !msg || msg.sender_id !== user.id) return;
+
+    if (msg.media_path) {
+      await supabase.storage.from(MEDIA_BUCKET).remove([msg.media_path]).catch(() => {});
+    }
+
     const { error: err } = await supabase
       .from('messages')
       .update({
@@ -791,6 +843,7 @@ export default function App() {
       .eq('id', msg.id)
       .eq('sender_id', user.id);
     if (err) return setError(err.message);
+
     setMessages((prev) =>
       prev.map((m) =>
         m.id === msg.id
@@ -803,7 +856,7 @@ export default function App() {
     showToast('Pesan dihapus untuk semua');
   }
 
-  async function handleDeleteConversationForMe(convId) {
+  async function handleHideConversationForMe(convId) {
     if (!supabase || !user || !convId) return;
     const { error: err } = await supabase
       .from('hidden_conversations')
@@ -812,36 +865,6 @@ export default function App() {
         { onConflict: 'user_id,conversation_id' }
       );
     if (err) return setError(err.message);
-    setConversations((prev) => prev.filter((c) => c.id !== convId));
-    if (activeConvId === convId) {
-      setActiveConvId(null);
-      setMessages([]);
-      setMobilePane('list');
-    }
-    setDeleteTarget(null);
-    showToast('Chat dihapus untuk Anda');
-  }
-
-  async function handleDeleteConversationForEveryone(convId) {
-    if (!supabase || !user || !convId) return;
-    const { error: msgErr } = await supabase
-      .from('messages')
-      .update({
-        deleted_for_everyone: true,
-        deleted_at: new Date().toISOString(),
-        content: null,
-        media_path: null,
-        media_name: null,
-      })
-      .eq('conversation_id', convId);
-    if (msgErr) return setError(msgErr.message);
-
-    await supabase
-      .from('hidden_conversations')
-      .upsert(
-        { user_id: user.id, conversation_id: convId, hidden_at: new Date().toISOString() },
-        { onConflict: 'user_id,conversation_id' }
-      );
 
     setConversations((prev) => prev.filter((c) => c.id !== convId));
     if (activeConvId === convId) {
@@ -850,7 +873,7 @@ export default function App() {
       setMobilePane('list');
     }
     setDeleteTarget(null);
-    showToast('Chat dihapus untuk semua');
+    showToast('Riwayat chat disembunyikan untuk Anda');
   }
 
   async function handleUploadStory(e) {
@@ -1268,15 +1291,17 @@ export default function App() {
                 </div>
               ) : (
                 conversations.map((c) => (
-                  <button
+                  <div
                     key={c.id}
-                    type="button"
-                    onClick={() => openConversation(c.id)}
-                    className={`w-full text-left p-2.5 rounded-xl neo-card flex items-center justify-between gap-2 ${
+                    className={`w-full p-2.5 rounded-xl neo-card flex items-center justify-between gap-2 ${
                       c.id === activeConvId ? 'bg-emerald-200' : 'bg-white'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => openConversation(c.id)}
+                      className="flex-1 text-left flex items-center gap-2.5 min-w-0"
+                    >
                       <AvatarCircle src={c.peer_avatar} name={c.peer_username} size="w-10 h-10" />
                       <div className="min-w-0">
                         <div className="font-black text-sm flex items-center gap-1.5 truncate">
@@ -1287,13 +1312,22 @@ export default function App() {
                           {c.last_content || 'Belum ada pesan'}
                         </div>
                       </div>
+                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {c.unread_count > 0 && (
+                        <span className="bg-pink-500 text-white text-xs font-black px-2 py-0.5 rounded-full border border-neutral-900">
+                          {c.unread_count}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget({ type: 'conversation', convId: c.id })}
+                        className="neo-btn bg-rose-200 px-2 py-1 rounded-lg text-[11px] font-black"
+                      >
+                        Sembunyi
+                      </button>
                     </div>
-                    {c.unread_count > 0 && (
-                      <span className="bg-pink-500 text-white text-xs font-black px-2 py-0.5 rounded-full border border-neutral-900 shrink-0">
-                        {c.unread_count}
-                      </span>
-                    )}
-                  </button>
+                  </div>
                 ))
               )}
             </div>
@@ -1388,7 +1422,7 @@ export default function App() {
                   onClick={() => setDeleteTarget({ type: 'conversation', convId: activeConv.id })}
                   className="neo-btn bg-rose-200 px-2.5 py-1 rounded-lg text-xs font-black shrink-0"
                 >
-                  Hapus
+                  Sembunyi
                 </button>
               </div>
 
@@ -1416,12 +1450,12 @@ export default function App() {
                               </>
                             )}
                           </div>
-                          {!m.deleted_for_everyone && (
+                          {mine && !m.deleted_for_everyone && (
                             <button
                               type="button"
                               onClick={() => setDeleteTarget({ type: 'message', msg: m })}
                               className="text-xs font-black px-1 leading-none opacity-75 hover:opacity-100"
-                              aria-label="Opsi pesan"
+                              aria-label="Opsi pesan saya"
                             >
                               ⋯
                             </button>
@@ -1522,32 +1556,40 @@ export default function App() {
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-3">
           <div className="bg-white neo-card rounded-2xl p-4 w-full max-w-sm space-y-2.5">
-            <h3 className="font-black text-base">
-              {deleteTarget.type === 'conversation' ? 'Hapus Percakapan?' : 'Hapus Pesan?'}
-            </h3>
-            <button
-              type="button"
-              onClick={() =>
-                deleteTarget.type === 'conversation'
-                  ? handleDeleteConversationForMe(deleteTarget.convId)
-                  : handleDeleteMessageForMe(deleteTarget.msg)
-              }
-              className="w-full neo-btn bg-amber-200 py-2.5 rounded-xl font-black text-sm"
-            >
-              Hapus untuk saya
-            </button>
-            {(deleteTarget.type === 'conversation' || deleteTarget.msg?.sender_id === user.id) && (
-              <button
-                type="button"
-                onClick={() =>
-                  deleteTarget.type === 'conversation'
-                    ? handleDeleteConversationForEveryone(deleteTarget.convId)
-                    : handleDeleteMessageForEveryone(deleteTarget.msg)
-                }
-                className="w-full neo-btn bg-rose-500 text-white py-2.5 rounded-xl font-black text-sm"
-              >
-                Hapus untuk semua
-              </button>
+            {deleteTarget.type === 'conversation' ? (
+              <>
+                <h3 className="font-black text-base">Sembunyikan Riwayat Chat?</h3>
+                <p className="text-xs text-neutral-600">
+                  Hanya menyembunyikan chat ini di akun Anda (tidak menghapus pesan orang lain).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleHideConversationForMe(deleteTarget.convId)}
+                  className="w-full neo-btn bg-amber-200 py-2.5 rounded-xl font-black text-sm"
+                >
+                  Hapus untuk saya
+                </button>
+              </>
+            ) : (
+              deleteTarget.msg?.sender_id === user.id && (
+                <>
+                  <h3 className="font-black text-base">Hapus Pesan Anda?</h3>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteMessageForMe(deleteTarget.msg)}
+                    className="w-full neo-btn bg-amber-200 py-2.5 rounded-xl font-black text-sm"
+                  >
+                    Hapus untuk saya
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteMessageForEveryone(deleteTarget.msg)}
+                    className="w-full neo-btn bg-rose-500 text-white py-2.5 rounded-xl font-black text-sm"
+                  >
+                    Hapus untuk semua
+                  </button>
+                </>
+              )
             )}
             <button
               type="button"
