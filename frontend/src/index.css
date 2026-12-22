@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+.bg-dot-mint {
+  background-color: #bbf7d0;
+  background-image: radial-gradient(#11182722 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.bg-dot-cream {
+  background-color: #fef9c3;
+  background-image: radial-gradient(#11182720 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.bg-dot-rose {
+  background-color: #fbcfe8;
+  background-image: radial-gradient(#11182720 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.neo-card {
+  border: 2.5px solid #111827;
+  box-shadow: 4px 4px 0px #111827;
+}
+
+.neo-btn {
+  border: 2.5px solid #111827;
+  box-shadow: 3px 3px 0px #111827;
+  transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+.neo-btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0px #111827;
+}
