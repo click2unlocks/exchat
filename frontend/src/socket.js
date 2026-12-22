@@ -1,146 +1,51 @@
-import { supabase } from './lib/supabase';
+import { supabase } from './supabaseClient';
 
 const listeners = new Map();
-let globalChannel = null;
-const convChannels = new Map();
-let currentUserId = null;
+let channel = null;
 
 function emitLocal(event, payload) {
-  const handlers = listeners.get(event) || [];
-  handlers.forEach((cb) => cb(payload));
+  const set = listeners.get(event);
+  if (!set) return;
+  for (const fn of set) fn(payload);
 }
 
 export const socket = {
-  connected: false,
-
-  async connect() {
-    if (globalChannel) return;
-
-    const { data: { user } } = await supabase.auth.getUser();
-    currentUserId = user?.id || null;
-    if (!currentUserId) return;
-
-    await supabase
-      .from('users')
-      .update({ is_online: true })
-      .eq('id', currentUserId);
-
-    globalChannel = supabase.channel('exchat-global', {
-      config: { presence: { key: currentUserId } },
-    });
-
-    globalChannel
-      .on('presence', { event: 'join' }, ({ key }) => {
-        emitLocal('presence:update', { user_id: key, is_online: true });
-      })
-      .on('presence', { event: 'leave' }, ({ key }) => {
-        emitLocal('presence:update', {
-          user_id: key,
-          is_online: false,
-          last_seen: new Date().toISOString(),
-        });
-      })
-      .on('broadcast', { event: '*' }, ({ event, payload }) => {
-        emitLocal(event, payload);
-      })
-      .subscribe(async (status) => {
-        this.connected = status === 'SUBSCRIBED';
-        if (this.connected) {
-          await globalChannel.track({
-            user_id: currentUserId,
-            online_at: new Date().toISOString(),
-          });
-          emitLocal('connect');
+  connect() {
+    if (!supabase || channel) return;
+    channel = supabase
+      .channel('exchat-realtime')
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'messages' },
+        (payload) => emitLocal('message:new', { message: payload.new })
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'messages' },
+        (payload) => {
+          if (payload.new?.read_at) {
+            emitLocal('message:read_ack', {
+              conversationId: payload.new.conversation_id,
+              readAt: payload.new.read_at,
+            });
+          }
         }
-      });
+      )
+      .subscribe();
   },
-
-  async disconnect() {
-    if (currentUserId) {
-      await supabase
-        .from('users')
-        .update({ is_online: false, last_seen: new Date().toISOString() })
-        .eq('id', currentUserId);
+  disconnect() {
+    if (channel && supabase) {
+      supabase.removeChannel(channel);
+      channel = null;
     }
-
-    convChannels.forEach((ch) => supabase.removeChannel(ch));
-    convChannels.clear();
-
-    if (globalChannel) {
-      supabase.removeChannel(globalChannel);
-      globalChannel = null;
-    }
-
-    this.connected = false;
+    return Promise.resolve();
   },
-
-  on(event, callback) {
-    if (!listeners.has(event)) listeners.set(event, []);
-    listeners.get(event).push(callback);
+  on(event, fn) {
+    if (!listeners.has(event)) listeners.set(event, new Set());
+    listeners.get(event).add(fn);
   },
-
-  off(event, callback) {
-    if (!listeners.has(event)) return;
-    if (!callback) {
-      listeners.delete(event);
-      return;
-    }
-    listeners.set(
-      event,
-      listeners.get(event).filter((cb) => cb !== callback)
-    );
+  off(event, fn) {
+    listeners.get(event)?.delete(fn);
   },
-
-  async emit(event, payload) {
-    if (event === 'conversation:join') {
-      const conversationId = payload;
-      if (!conversationId || convChannels.has(conversationId)) return;
-
-      const ch = supabase.channel(`conv:${conversationId}`);
-      ch.on('broadcast', { event: '*' }, ({ event: ev, payload: data }) => {
-        emitLocal(ev, data);
-      })
-        .on(
-          'postgres_changes',
-          {
-            event: 'INSERT',
-            schema: 'public',
-            table: 'messages',
-            filter: `conversation_id=eq.${conversationId}`,
-          },
-          (p) => emitLocal('message:new', p.new)
-        )
-        .subscribe();
-
-      convChannels.set(conversationId, ch);
-      return;
-    }
-
-    if (event === 'message:read') {
-      const { conversationId } = payload || {};
-      if (!conversationId || !currentUserId) return;
-
-      const now = new Date().toISOString();
-      await supabase
-        .from('messages')
-        .update({ read_at: now })
-        .eq('conversation_id', conversationId)
-        .neq('sender_id', currentUserId)
-        .is('read_at', null);
-
-      const ch = convChannels.get(conversationId) || globalChannel;
-      if (ch) {
-        ch.send({
-          type: 'broadcast',
-          event: 'message:read_ack',
-          payload: { conversationId, readerId: currentUserId, readAt: now },
-        });
-      }
-      return;
-    }
-
-    if (globalChannel) {
-      globalChannel.send({ type: 'broadcast', event, payload });
-    }
-  },
+  emit() {},
 };
