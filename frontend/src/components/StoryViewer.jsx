@@ -16,6 +16,8 @@ function normalizeStoragePath(rawValue, bucketName) {
   clean = clean.replace(/^\/+/, '');
   const prefixA = `${bucketName}/`;
   const prefixB = `public/${bucketName}/`;
+  const prefixC = `object/public/${bucketName}/`;
+  if (clean.startsWith(prefixC)) clean = clean.slice(prefixC.length);
   if (clean.startsWith(prefixB)) clean = clean.slice(prefixB.length);
   if (clean.startsWith(prefixA)) clean = clean.slice(prefixA.length);
   return clean;
@@ -44,11 +46,12 @@ function buildCandidateUrls(story) {
   return urls;
 }
 
-function formatTime(ts) {
-  if (!ts) return 'Baru saja';
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return 'Baru saja';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function formatStoryTime(story) {
+  const rawTs = story?.created_at || story?.inserted_at || story?.updated_at;
+  if (!rawTs) return 'Waktu tidak tersedia';
+  const d = new Date(rawTs);
+  if (Number.isNaN(d.getTime())) return String(rawTs);
+  return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
 }
 
 function ViewerAvatar({ src, name }) {
@@ -91,6 +94,7 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
   const [index, setIndex] = useState(0);
   const [urlIndex, setUrlIndex] = useState(0);
   const [mediaExhausted, setMediaExhausted] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [viewers, setViewers] = useState([]);
   const [showViewersSheet, setShowViewersSheet] = useState(false);
 
@@ -205,6 +209,21 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
     }
   }
 
+  async function handleDeleteClick() {
+    if (!onDeleteStory || deleting) return;
+    setDeleting(true);
+    try {
+      await onDeleteStory(story);
+      if (items.length <= 1) {
+        onClose?.();
+      } else {
+        setIndex((i) => Math.max(0, Math.min(i, items.length - 2)));
+      }
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <div className="fixed inset-0 z-50 bg-neutral-950 text-white flex flex-col p-4">
       <div className="flex gap-1.5 mb-3">
@@ -217,16 +236,17 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
 
       <div className="flex items-center justify-between gap-2 mb-4">
         <div className="bg-amber-200 text-neutral-900 neo-card px-3 py-1 rounded-lg text-sm font-bold truncate">
-          {group.username} • {formatTime(story.created_at)}
+          {group.username} • {formatStoryTime(story)}
         </div>
         <div className="flex gap-2 shrink-0">
           {isOwner && (
             <button
               type="button"
-              onClick={() => onDeleteStory(story.id)}
-              className="neo-btn bg-rose-500 text-white px-3 py-1 rounded-lg text-xs font-bold"
+              disabled={deleting}
+              onClick={handleDeleteClick}
+              className="neo-btn bg-rose-500 text-white px-3 py-1 rounded-lg text-xs font-bold disabled:opacity-60"
             >
-              Hapus
+              {deleting ? 'Menghapus...' : 'Hapus'}
             </button>
           )}
           <button
@@ -269,6 +289,16 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
         ) : (
           <div className="bg-neutral-900 border border-white/20 rounded-xl px-4 py-3 text-xs text-neutral-300 text-center space-y-1 max-w-sm">
             <div className="font-bold">Media story tidak dapat dimuat</div>
+            {activeMediaUrl && (
+              <a
+                href={activeMediaUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="underline text-emerald-300 block break-all"
+              >
+                Buka URL media
+              </a>
+            )}
             {story.media_path && (
               <div className="text-[10px] opacity-70 break-all">{story.media_path}</div>
             )}
@@ -304,7 +334,7 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
                       <ViewerAvatar src={v.profile_picture} name={v.username} />
                       <span className="font-bold truncate">@{v.username}</span>
                     </div>
-                    <span className="text-neutral-400 shrink-0">{formatTime(v.viewed_at)}</span>
+                    <span className="text-neutral-400 shrink-0">{formatStoryTime({ created_at: v.viewed_at })}</span>
                   </div>
                 ))
               )}
