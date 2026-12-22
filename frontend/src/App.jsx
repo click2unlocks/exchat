@@ -28,30 +28,82 @@ function mapAuthUser(authUser, profile = null) {
 
 function getStorageUrl(path) {
   if (!path) return '';
-  if (String(path).startsWith('http')) return path;
+  const raw = String(path).trim();
+  if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
   if (!supabase) return '';
-  const { data } = supabase.storage.from(MEDIA_BUCKET).getPublicUrl(path);
+  const cleanPath = raw.replace(/^\/+/, '');
+  const { data } = supabase.storage.from(MEDIA_BUCKET).getPublicUrl(cleanPath);
   return data?.publicUrl || '';
 }
 
 function AvatarCircle({ src, name, size = 'w-10 h-10', textSize = 'text-xs' }) {
+  const [imgFailed, setImgFailed] = useState(false);
   const url = getStorageUrl(src);
   const initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
-  if (url) {
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [src]);
+
+  if (url && !imgFailed) {
     return (
       <img
         src={url}
         alt={name || 'Avatar'}
-        className={`${size} rounded-full object-cover border-2 border-neutral-900 shrink-0 bg-amber-200`}
+        onError={() => setImgFailed(true)}
+        className={`${size} rounded-full object-cover border-2 border-neutral-900 shrink-0 bg-amber-200 overflow-hidden`}
       />
     );
   }
   return (
     <div
-      className={`${size} rounded-full border-2 border-neutral-900 bg-amber-300 flex items-center justify-center font-black ${textSize} shrink-0`}
+      className={`${size} rounded-full border-2 border-neutral-900 bg-amber-300 flex items-center justify-center font-black leading-none overflow-hidden ${textSize} shrink-0`}
     >
       {initial}
     </div>
+  );
+}
+
+function MediaMessage({ msg, url }) {
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setFailed(false);
+  }, [url]);
+
+  if (!url || failed) {
+    return (
+      <div className="text-xs italic text-neutral-700 bg-white/70 border border-neutral-900 rounded-lg px-2.5 py-1.5 mb-1">
+        {msg.media_name || 'Media tidak dapat dimuat'}
+      </div>
+    );
+  }
+
+  if (msg.message_type === 'image') {
+    return (
+      <img
+        src={url}
+        alt={msg.media_name || 'img'}
+        onError={() => setFailed(true)}
+        className="rounded-lg max-h-64 w-auto object-cover mb-1 border border-neutral-900"
+      />
+    );
+  }
+
+  if (msg.message_type === 'video') {
+    return (
+      <video
+        src={url}
+        controls
+        onError={() => setFailed(true)}
+        className="rounded-lg max-h-64 w-full mb-1 border border-neutral-900"
+      />
+    );
+  }
+
+  return (
+    <a href={url} download={msg.media_name} className="underline font-bold block mb-1">
+      {msg.media_name || 'Unduh file'}
+    </a>
   );
 }
 
@@ -78,10 +130,13 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [searching, setSearching] = useState(false);
+  const [myContactIds, setMyContactIds] = useState([]);
+  const [mutualContactIds, setMutualContactIds] = useState([]);
   const [contacts, setContacts] = useState([]);
 
   const [stories, setStories] = useState([]);
   const [activeStoryGroup, setActiveStoryGroup] = useState(null);
+  const [storyReply, setStoryReply] = useState('');
   const [storyFile, setStoryFile] = useState(null);
   const [storyCaption, setStoryCaption] = useState('');
   const [storyBg, setStoryBg] = useState('bg-amber-200');
@@ -133,6 +188,36 @@ export default function App() {
       .maybeSingle();
 
     return created || null;
+  }
+
+  async function fetchContactState(currentUserId = user?.id) {
+    if (!supabase || !currentUserId) return { mine: [], mutual: [], list: [] };
+
+    const [{ data: iSaved }, { data: savedMe }] = await Promise.all([
+      supabase.from('contacts').select('contact_user_id').eq('user_id', currentUserId),
+      supabase.from('contacts').select('user_id').eq('contact_user_id', currentUserId),
+    ]);
+
+    const mine = (iSaved || []).map((r) => r.contact_user_id);
+    const whoSavedMe = new Set((savedMe || []).map((r) => r.user_id));
+    const mutual = mine.filter((id) => whoSavedMe.has(id));
+
+    let list = [];
+    if (mine.length) {
+      const { data: users } = await supabase
+        .from('users')
+        .select('id, username, phone_number, bio, profile_picture')
+        .in('id', mine);
+      list = (users || []).map((u) => ({
+        ...u,
+        isMutual: whoSavedMe.has(u.id),
+      }));
+    }
+
+    setMyContactIds(mine);
+    setMutualContactIds(mutual);
+    setContacts(list);
+    return { mine, mutual, list };
   }
 
   async function fetchConversations(currentUserId = user?.id) {
@@ -226,8 +311,8 @@ export default function App() {
     return data || [];
   }
 
-  async function fetchStories() {
-    if (!supabase) return [];
+  async function fetchStories(currentUserId = user?.id, mutualIds = mutualContactIds) {
+    if (!supabase || !currentUserId) return [];
     const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const { data } = await supabase
       .from('stories')
@@ -235,7 +320,9 @@ export default function App() {
       .gte('created_at', since)
       .order('created_at', { ascending: false });
 
-    const rows = data || [];
+    const allowedOwners = new Set([currentUserId, ...(mutualIds || [])]);
+    const rows = (data || []).filter((r) => allowedOwners.has(r.user_id));
+
     const userIds = [...new Set(rows.map((r) => r.user_id))];
     const { data: users } = userIds.length
       ? await supabase.from('users').select('id, username, profile_picture').in('id', userIds)
@@ -263,9 +350,14 @@ export default function App() {
 
   async function refreshAll(currentUserId = user?.id) {
     if (!currentUserId) return;
+    const contactState = await fetchContactState(currentUserId).catch(() => ({
+      mine: [],
+      mutual: [],
+      list: [],
+    }));
     const [convs, storyGroups, notifs] = await Promise.all([
       fetchConversations(currentUserId).catch(() => []),
-      fetchStories().catch(() => []),
+      fetchStories(currentUserId, contactState.mutual).catch(() => []),
       fetchNotifications(currentUserId).catch(() => []),
     ]);
     setConversations(convs);
@@ -461,32 +553,49 @@ export default function App() {
     setSearchQuery(q);
     if (!supabase || !user) return;
     const clean = q.trim().toLowerCase().replace(/^@/, '');
+    if (!clean) {
+      setSearchResults([]);
+      return;
+    }
     setSearching(true);
     try {
-      const query = supabase
+      const { data, error: qErr } = await supabase
         .from('users')
-        .select('id, username, phone_number, bio, profile_picture')
+        .select('id, username, bio, profile_picture')
         .neq('id', user.id)
+        .ilike('username', `%${clean}%`)
         .limit(15);
-
-      const { data, error: qErr } = clean
-        ? await query.or(`username.ilike.%${clean}%,phone_number.ilike.%${clean}%`)
-        : await query.order('username', { ascending: true });
 
       if (qErr) throw qErr;
       setSearchResults(data || []);
     } catch (err) {
-      setError(err.message || 'Gagal mencari kontak');
+      setError(err.message || 'Gagal mencari username');
     } finally {
       setSearching(false);
     }
   }
 
-  function addContactLocal(targetUser) {
-    setContacts((prev) =>
-      prev.some((c) => c.id === targetUser.id) ? prev : [targetUser, ...prev]
-    );
-    showToast(`@${targetUser.username} ditambahkan ke kontak`);
+  async function handleSaveContact(targetUser) {
+    if (!supabase || !user || !targetUser) return;
+    const alreadySaved = myContactIds.includes(targetUser.id);
+
+    if (alreadySaved) {
+      const { error: delErr } = await supabase
+        .from('contacts')
+        .delete()
+        .eq('user_id', user.id)
+        .eq('contact_user_id', targetUser.id);
+      if (delErr) return setError(delErr.message);
+      showToast(`@${targetUser.username} dihapus dari kontak`);
+    } else {
+      const { error: insErr } = await supabase
+        .from('contacts')
+        .upsert({ user_id: user.id, contact_user_id: targetUser.id }, { onConflict: 'user_id,contact_user_id' });
+      if (insErr) return setError(insErr.message);
+      showToast(`@${targetUser.username} disimpan ke kontak`);
+    }
+
+    await refreshAll(user.id);
   }
 
   async function startChatWith(targetUserId) {
@@ -531,6 +640,77 @@ export default function App() {
     ]);
 
     await openConversation(conv.id);
+  }
+
+  async function sendDirectText(targetUserId, contentText) {
+    if (!supabase || !user || !contentText.trim()) return;
+    const { data: myConvs } = await supabase
+      .from('conversation_participants')
+      .select('conversation_id')
+      .eq('user_id', user.id);
+    const myIds = (myConvs || []).map((r) => r.conversation_id);
+
+    let convId = null;
+    if (myIds.length) {
+      const { data: shared } = await supabase
+        .from('conversation_participants')
+        .select('conversation_id')
+        .eq('user_id', targetUserId)
+        .in('conversation_id', myIds)
+        .limit(1);
+      convId = shared?.[0]?.conversation_id || null;
+    }
+
+    if (!convId) {
+      const { data: conv, error: convErr } = await supabase
+        .from('conversations')
+        .insert({})
+        .select('id')
+        .single();
+      if (convErr) throw convErr;
+      convId = conv.id;
+      await supabase.from('conversation_participants').insert([
+        { conversation_id: convId, user_id: user.id },
+        { conversation_id: convId, user_id: targetUserId },
+      ]);
+    }
+
+    const { error: msgErr } = await supabase.from('messages').insert({
+      conversation_id: convId,
+      sender_id: user.id,
+      message_type: 'text',
+      content: contentText.trim(),
+    });
+    if (msgErr) throw msgErr;
+
+    await supabase.from('notifications').insert({
+      user_id: targetUserId,
+      type: 'story_reply',
+      reference_id: convId,
+      actor_id: user.id,
+      preview: contentText.trim(),
+    });
+
+    return convId;
+  }
+
+  async function handleReplyStory(e) {
+    e.preventDefault();
+    if (!activeStoryGroup || !storyReply.trim()) return;
+    setSubmitting(true);
+    try {
+      const replyText = `Balas story: ${storyReply.trim()}`;
+      const convId = await sendDirectText(activeStoryGroup.user_id, replyText);
+      setStoryReply('');
+      setActiveStoryGroup(null);
+      await refreshAll(user.id);
+      if (convId) await openConversation(convId);
+      showToast('Balasan story terkirim');
+    } catch (err) {
+      setError(err.message || 'Gagal membalas story');
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   async function handleSendMessage(e) {
@@ -592,7 +772,6 @@ export default function App() {
       .from('hidden_messages')
       .upsert({ user_id: user.id, message_id: msg.id }, { onConflict: 'user_id,message_id' });
     if (err) return setError(err.message);
-
     setHiddenMessageIds((prev) => (prev.includes(msg.id) ? prev : [...prev, msg.id]));
     setDeleteTarget(null);
     showToast('Pesan dihapus untuk Anda');
@@ -612,7 +791,6 @@ export default function App() {
       .eq('id', msg.id)
       .eq('sender_id', user.id);
     if (err) return setError(err.message);
-
     setMessages((prev) =>
       prev.map((m) =>
         m.id === msg.id
@@ -634,7 +812,6 @@ export default function App() {
         { onConflict: 'user_id,conversation_id' }
       );
     if (err) return setError(err.message);
-
     setConversations((prev) => prev.filter((c) => c.id !== convId));
     if (activeConvId === convId) {
       setActiveConvId(null);
@@ -884,6 +1061,7 @@ export default function App() {
 
   const activeConv = conversations.find((c) => c.id === activeConvId);
   const visibleMessages = messages.filter((m) => !hiddenMessageIds.includes(m.id));
+  const isMobileChatFullscreen = tab === 'chat' && mobilePane === 'room' && Boolean(activeConv);
   const bgClass =
     tab === 'profile' || tab === 'settings'
       ? 'bg-dot-rose'
@@ -892,233 +1070,244 @@ export default function App() {
         : 'bg-dot-mint';
 
   return (
-    <div className={`min-h-dvh ${bgClass} flex flex-col overflow-x-hidden pb-16 md:pb-0`}>
+    <div className={`min-h-dvh ${bgClass} flex flex-col overflow-x-hidden ${isMobileChatFullscreen ? 'pb-0' : 'pb-16 md:pb-0'}`}>
       {toast && (
-        <div className="fixed top-16 right-3 z-50 bg-amber-300 neo-card px-3.5 py-2 rounded-xl font-bold text-xs">
+        <div className="fixed top-4 right-3 z-50 bg-amber-300 neo-card px-3.5 py-2 rounded-xl font-bold text-xs">
           {toast}
         </div>
       )}
 
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b-2 border-neutral-900 px-3 py-2.5 flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => {
-            setTab('profile');
-            setMobilePane('room');
-          }}
-          className="flex items-center gap-2 min-w-0 text-left"
-        >
-          <AvatarCircle src={user.profile_picture} name={user.username} size="w-9 h-9" />
-          <div className="min-w-0">
-            <div className="font-black text-base leading-none truncate">WANGCHAT</div>
-            <div className="text-[11px] font-bold text-neutral-600 truncate">@{user.username}</div>
-          </div>
-        </button>
-
-        <div className="hidden md:flex items-center gap-1.5">
-          {['home', 'chat', 'contacts', 'profile', 'settings'].map((t) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => setTab(t)}
-              className={`neo-btn px-3 py-1 rounded-lg text-xs font-bold capitalize ${
-                tab === t ? 'bg-emerald-300' : 'bg-white'
-              }`}
-            >
-              {t === 'contacts' ? 'Kontak' : t}
-            </button>
-          ))}
-          <button type="button" onClick={handleLogout} className="neo-btn bg-rose-500 text-white px-3 py-1 rounded-lg text-xs font-bold">
-            Logout
+      {!isMobileChatFullscreen && (
+        <header className="sticky top-0 z-30 bg-white/95 backdrop-blur border-b-2 border-neutral-900 px-3 py-2.5 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setTab('profile');
+              setMobilePane('room');
+            }}
+            className="flex items-center gap-2 min-w-0 text-left"
+          >
+            <AvatarCircle src={user.profile_picture} name={user.username} size="w-9 h-9" />
+            <div className="min-w-0">
+              <div className="font-black text-base leading-none truncate">WANGCHAT</div>
+              <div className="text-[11px] font-bold text-neutral-600 truncate">@{user.username}</div>
+            </div>
           </button>
-        </div>
 
-        <button
-          type="button"
-          onClick={handleLogout}
-          className="md:hidden neo-btn bg-rose-500 text-white px-2.5 py-1.5 rounded-lg text-xs font-bold shrink-0"
-        >
-          Keluar
-        </button>
-      </header>
+          <div className="hidden md:flex items-center gap-1.5">
+            {['home', 'chat', 'contacts', 'profile', 'settings'].map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setTab(t)}
+                className={`neo-btn px-3 py-1 rounded-lg text-xs font-bold capitalize ${
+                  tab === t ? 'bg-emerald-300' : 'bg-white'
+                }`}
+              >
+                {t === 'contacts' ? 'Kontak' : t}
+              </button>
+            ))}
+            <button type="button" onClick={handleLogout} className="neo-btn bg-rose-500 text-white px-3 py-1 rounded-lg text-xs font-bold">
+              Logout
+            </button>
+          </div>
 
-      {error && (
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="md:hidden neo-btn bg-rose-500 text-white px-2.5 py-1.5 rounded-lg text-xs font-bold shrink-0"
+          >
+            Keluar
+          </button>
+        </header>
+      )}
+
+      {error && !isMobileChatFullscreen && (
         <div className="mx-3 mt-2 bg-rose-200 border-2 border-neutral-900 px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2">
           <span>{error}</span>
           <button type="button" onClick={() => setError('')}>✕</button>
         </div>
       )}
 
-      <main className="flex-1 max-w-6xl w-full mx-auto p-3 grid grid-cols-1 md:grid-cols-12 gap-3">
-        <section
-          className={`md:col-span-4 bg-white neo-card rounded-2xl p-3 flex flex-col gap-3 ${
-            mobilePane === 'room' && tab === 'chat' ? 'hidden md:flex' : 'flex'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex-1 min-w-0">
-              <StoryBar
-                currentUser={user}
-                stories={stories}
-                onOpenUpload={() => setShowStoryModal(true)}
-                onOpenStory={(group) => setActiveStoryGroup(group)}
-              />
+      <main
+        className={
+          isMobileChatFullscreen
+            ? 'flex-1 w-full flex flex-col h-dvh'
+            : 'flex-1 max-w-6xl w-full mx-auto p-3 grid grid-cols-1 md:grid-cols-12 gap-3'
+        }
+      >
+        {!isMobileChatFullscreen && (
+          <section
+            className={`md:col-span-4 bg-white neo-card rounded-2xl p-3 flex flex-col gap-3 ${
+              mobilePane === 'room' && tab === 'chat' ? 'hidden md:flex' : 'flex'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex-1 min-w-0">
+                <StoryBar
+                  currentUser={user}
+                  stories={stories}
+                  onOpenUpload={() => setShowStoryModal(true)}
+                  onOpenStory={(group) => setActiveStoryGroup(group)}
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowStoryModal(true)}
+                className="neo-btn bg-amber-300 px-2.5 py-2 rounded-xl text-xs font-black shrink-0"
+              >
+                + Story
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => setShowStoryModal(true)}
-              className="neo-btn bg-amber-300 px-2.5 py-2 rounded-xl text-xs font-black shrink-0"
-            >
-              + Story
-            </button>
-          </div>
 
-          <div className="flex gap-1.5">
-            <input
-              value={searchQuery}
-              onChange={(e) => handleSearch(e.target.value)}
-              onFocus={() => handleSearch(searchQuery)}
-              placeholder="Cari username / no HP..."
-              className="flex-1 min-w-0 neo-card rounded-xl px-3 py-2 text-sm"
-            />
-            <button
-              type="button"
-              onClick={() => handleSearch(searchQuery)}
-              className="neo-btn bg-emerald-300 px-3 py-2 rounded-xl text-xs font-black shrink-0"
-            >
-              Cari
-            </button>
-          </div>
+            <div className="flex gap-1.5">
+              <input
+                value={searchQuery}
+                onChange={(e) => handleSearch(e.target.value)}
+                placeholder="Cari username saja..."
+                className="flex-1 min-w-0 neo-card rounded-xl px-3 py-2 text-sm"
+              />
+              <button
+                type="button"
+                onClick={() => handleSearch(searchQuery)}
+                className="neo-btn bg-emerald-300 px-3 py-2 rounded-xl text-xs font-black shrink-0"
+              >
+                Cari
+              </button>
+            </div>
 
-          {searching && <div className="text-xs font-semibold text-neutral-600">Mencari...</div>}
+            {searching && <div className="text-xs font-semibold text-neutral-600">Mencari username...</div>}
 
-          {(searchResults.length > 0 || searchQuery.trim()) && !searching && (
-            <div className="space-y-1.5 bg-amber-50 p-2.5 rounded-xl border-2 border-neutral-900 max-h-52 overflow-y-auto">
-              {searchResults.length === 0 ? (
-                <div className="text-xs text-neutral-600">Pengguna tidak ditemukan.</div>
-              ) : (
-                searchResults.map((u) => (
-                  <div key={u.id} className="flex items-center justify-between gap-2 text-sm py-1">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <AvatarCircle src={u.profile_picture} name={u.username} size="w-8 h-8" />
-                      <div className="min-w-0">
-                        <div className="font-bold truncate">@{u.username}</div>
-                        {u.phone_number && <div className="text-[11px] text-neutral-600 truncate">{u.phone_number}</div>}
+            {(searchResults.length > 0 || searchQuery.trim()) && !searching && (
+              <div className="space-y-1.5 bg-amber-50 p-2.5 rounded-xl border-2 border-neutral-900 max-h-52 overflow-y-auto">
+                {searchResults.length === 0 ? (
+                  <div className="text-xs text-neutral-600">Username tidak ditemukan.</div>
+                ) : (
+                  searchResults.map((u) => {
+                    const saved = myContactIds.includes(u.id);
+                    return (
+                      <div key={u.id} className="flex items-center justify-between gap-2 text-sm py-1">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <AvatarCircle src={u.profile_picture} name={u.username} size="w-8 h-8" />
+                          <div className="font-bold truncate">@{u.username}</div>
+                        </div>
+                        <div className="flex gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleSaveContact(u)}
+                            className={`neo-btn px-2 py-1 rounded-lg text-xs font-bold ${
+                              saved ? 'bg-neutral-200' : 'bg-amber-200'
+                            }`}
+                          >
+                            {saved ? 'Tersimpan' : '+ Kontak'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => startChatWith(u.id)}
+                            className="neo-btn bg-emerald-400 px-2.5 py-1 rounded-lg text-xs font-bold"
+                          >
+                            Chat
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex gap-1 shrink-0">
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {tab === 'contacts' && (
+              <div className="space-y-2">
+                <h2 className="font-black text-sm">Kontak Tersimpan</h2>
+                {contacts.length === 0 ? (
+                  <p className="text-xs text-neutral-600">Belum ada kontak. Cari username lalu klik + Kontak.</p>
+                ) : (
+                  contacts.map((c) => (
+                    <div key={c.id} className="flex items-center justify-between p-2 rounded-xl border-2 border-neutral-900 bg-neutral-50 gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <AvatarCircle src={c.profile_picture} name={c.username} size="w-8 h-8" />
+                        <div className="min-w-0">
+                          <div className="font-bold text-sm truncate">@{c.username}</div>
+                          <div className="text-[10px] font-semibold text-neutral-600">
+                            {c.isMutual ? 'Mutual (Story aktif)' : 'Menunggu save balik'}
+                          </div>
+                        </div>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => addContactLocal(u)}
-                        className="neo-btn bg-amber-200 px-2 py-1 rounded-lg text-xs font-bold"
-                      >
-                        + Kontak
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startChatWith(u.id)}
-                        className="neo-btn bg-emerald-400 px-2.5 py-1 rounded-lg text-xs font-bold"
+                        onClick={() => startChatWith(c.id)}
+                        className="neo-btn bg-emerald-300 px-2.5 py-1 rounded-lg text-xs font-bold shrink-0"
                       >
                         Chat
                       </button>
                     </div>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {tab === 'contacts' && (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h2 className="font-black text-sm">Kontak Tersimpan</h2>
-                <button
-                  type="button"
-                  onClick={() => handleSearch('')}
-                  className="text-xs font-bold underline"
-                >
-                  Tampilkan semua user
-                </button>
+                  ))
+                )}
               </div>
-              {contacts.length === 0 ? (
-                <p className="text-xs text-neutral-600">Belum ada kontak. Cari username lalu klik + Kontak.</p>
-              ) : (
-                contacts.map((c) => (
-                  <div key={c.id} className="flex items-center justify-between p-2 rounded-xl border-2 border-neutral-900 bg-neutral-50">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <AvatarCircle src={c.profile_picture} name={c.username} size="w-8 h-8" />
-                      <span className="font-bold text-sm truncate">@{c.username}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => startChatWith(c.id)}
-                      className="neo-btn bg-emerald-300 px-2.5 py-1 rounded-lg text-xs font-bold"
-                    >
-                      Chat
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          {tab === 'home' && (
-            <div className="space-y-2">
-              <h2 className="font-black text-sm">Notifikasi Terbaru</h2>
-              {notifications.length === 0 ? (
-                <p className="text-xs text-neutral-600">Belum ada notifikasi.</p>
-              ) : (
-                notifications.slice(0, 6).map((n) => (
-                  <div key={n.id} className="p-2 rounded-xl border border-neutral-900 bg-neutral-50 text-xs">
-                    <span className="font-bold">Pesan:</span> {n.preview}
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-
-          <div className="flex-1 overflow-y-auto space-y-2">
-            {conversations.length === 0 ? (
-              <div className="neo-card rounded-xl p-4 text-center text-sm font-semibold bg-neutral-50">
-                Belum ada chat. Cari username atau tekan Cari untuk mulai.
-              </div>
-            ) : (
-              conversations.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => openConversation(c.id)}
-                  className={`w-full text-left p-2.5 rounded-xl neo-card flex items-center justify-between gap-2 ${
-                    c.id === activeConvId ? 'bg-emerald-200' : 'bg-white'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <AvatarCircle src={c.peer_avatar} name={c.peer_username} size="w-10 h-10" />
-                    <div className="min-w-0">
-                      <div className="font-black text-sm flex items-center gap-1.5 truncate">
-                        {c.peer_username}
-                        <span className={`w-2 h-2 rounded-full shrink-0 ${c.peer_online ? 'bg-emerald-500' : 'bg-neutral-400'}`} />
-                      </div>
-                      <div className="text-xs text-neutral-700 truncate">
-                        {c.last_content || 'Belum ada pesan'}
-                      </div>
-                    </div>
-                  </div>
-                  {c.unread_count > 0 && (
-                    <span className="bg-pink-500 text-white text-xs font-black px-2 py-0.5 rounded-full border border-neutral-900 shrink-0">
-                      {c.unread_count}
-                    </span>
-                  )}
-                </button>
-              ))
             )}
-          </div>
-        </section>
+
+            {tab === 'home' && (
+              <div className="space-y-2">
+                <h2 className="font-black text-sm">Notifikasi Terbaru</h2>
+                {notifications.length === 0 ? (
+                  <p className="text-xs text-neutral-600">Belum ada notifikasi.</p>
+                ) : (
+                  notifications.slice(0, 6).map((n) => (
+                    <div key={n.id} className="p-2 rounded-xl border border-neutral-900 bg-neutral-50 text-xs">
+                      <span className="font-bold">Notif:</span> {n.preview}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto space-y-2">
+              {conversations.length === 0 ? (
+                <div className="neo-card rounded-xl p-4 text-center text-sm font-semibold bg-neutral-50">
+                  Belum ada chat. Cari username untuk mulai.
+                </div>
+              ) : (
+                conversations.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => openConversation(c.id)}
+                    className={`w-full text-left p-2.5 rounded-xl neo-card flex items-center justify-between gap-2 ${
+                      c.id === activeConvId ? 'bg-emerald-200' : 'bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <AvatarCircle src={c.peer_avatar} name={c.peer_username} size="w-10 h-10" />
+                      <div className="min-w-0">
+                        <div className="font-black text-sm flex items-center gap-1.5 truncate">
+                          {c.peer_username}
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${c.peer_online ? 'bg-emerald-500' : 'bg-neutral-400'}`} />
+                        </div>
+                        <div className="text-xs text-neutral-700 truncate">
+                          {c.last_content || 'Belum ada pesan'}
+                        </div>
+                      </div>
+                    </div>
+                    {c.unread_count > 0 && (
+                      <span className="bg-pink-500 text-white text-xs font-black px-2 py-0.5 rounded-full border border-neutral-900 shrink-0">
+                        {c.unread_count}
+                      </span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          </section>
+        )}
 
         <section
-          className={`md:col-span-8 bg-white neo-card rounded-2xl p-3.5 flex flex-col min-h-[68dvh] ${
-            mobilePane === 'list' && tab === 'chat' ? 'hidden md:flex' : 'flex'
-          }`}
+          className={
+            isMobileChatFullscreen
+              ? 'flex-1 bg-white flex flex-col h-full w-full'
+              : `md:col-span-8 bg-white neo-card rounded-2xl p-3.5 flex flex-col min-h-[68dvh] ${
+                  mobilePane === 'list' && tab === 'chat' ? 'hidden md:flex' : 'flex'
+                }`
+          }
         >
           {tab === 'profile' || tab === 'settings' ? (
             <form onSubmit={handleProfileSave} className="space-y-3 max-w-md w-full">
@@ -1134,14 +1323,11 @@ export default function App() {
                   textSize="text-xl"
                 />
                 <label className="neo-btn bg-amber-200 px-3 py-2 rounded-xl text-xs font-black cursor-pointer">
-                  Pilih Foto Bulat
+                  Upload Foto Bulat
                   <input type="file" accept="image/*" onChange={onAvatarChange} className="hidden" />
                 </label>
               </div>
 
-              <div className="text-xs font-semibold text-neutral-600">
-                Nomor Telepon: {user.phone_number || '-'}
-              </div>
               <input
                 value={profileForm.username}
                 onChange={(e) => setProfileForm({ ...profileForm, username: e.target.value })}
@@ -1180,7 +1366,7 @@ export default function App() {
             </div>
           ) : (
             <>
-              <div className="pb-2.5 mb-2.5 border-b-2 border-neutral-900 flex items-center justify-between gap-2">
+              <div className="px-3 py-2.5 border-b-2 border-neutral-900 flex items-center justify-between gap-2 bg-white">
                 <div className="flex items-center gap-2.5 min-w-0">
                   <button
                     type="button"
@@ -1206,7 +1392,7 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="flex-1 overflow-y-auto space-y-2.5 bg-dot-mint p-3 rounded-xl border-2 border-neutral-900">
+              <div className="flex-1 overflow-y-auto space-y-2.5 bg-dot-mint p-3">
                 {visibleMessages.map((m) => {
                   const mine = m.sender_id === user.id;
                   const url = getStorageUrl(m.media_path);
@@ -1223,16 +1409,8 @@ export default function App() {
                               <p className="italic text-neutral-600">Pesan ini telah dihapus</p>
                             ) : (
                               <>
-                                {m.message_type === 'image' && url && (
-                                  <img src={url} alt={m.media_name || 'img'} className="rounded-lg max-h-60 mb-1" />
-                                )}
-                                {m.message_type === 'video' && url && (
-                                  <video src={url} controls className="rounded-lg max-h-60 mb-1" />
-                                )}
-                                {m.message_type === 'file' && url && (
-                                  <a href={url} download={m.media_name} className="underline font-bold block mb-1">
-                                    {m.media_name || 'Unduh file'}
-                                  </a>
+                                {(m.message_type === 'image' || m.message_type === 'video' || m.message_type === 'file') && (
+                                  <MediaMessage msg={m} url={url} />
                                 )}
                                 {m.content && <p className="break-words">{m.content}</p>}
                               </>
@@ -1260,7 +1438,7 @@ export default function App() {
               </div>
 
               {showEmoji && (
-                <div className="flex flex-wrap gap-2 mt-2">
+                <div className="flex flex-wrap gap-2 px-3 py-1.5 bg-white border-t border-neutral-200">
                   {EMOJIS.map((em) => (
                     <button key={em} type="button" onClick={() => setText((t) => t + em)} className="text-xl">
                       {em}
@@ -1269,7 +1447,7 @@ export default function App() {
                 </div>
               )}
 
-              <form onSubmit={handleSendMessage} className="mt-2.5 flex items-center gap-1.5">
+              <form onSubmit={handleSendMessage} className="p-2.5 bg-white border-t-2 border-neutral-900 flex items-center gap-1.5">
                 <button type="button" onClick={() => setShowEmoji((v) => !v)} className="neo-btn bg-amber-200 px-2.5 py-2 rounded-xl font-bold">
                   😊
                 </button>
@@ -1292,52 +1470,54 @@ export default function App() {
         </section>
       </main>
 
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t-2 border-neutral-900 grid grid-cols-5 py-1.5 px-1 text-[11px] font-black">
-        <button type="button" onClick={() => setTab('home')} className={`py-1 rounded-lg ${tab === 'home' ? 'bg-amber-300' : ''}`}>
-          Home
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setTab('chat');
-            setMobilePane('list');
-          }}
-          className={`py-1 rounded-lg ${tab === 'chat' ? 'bg-emerald-300' : ''}`}
-        >
-          Chat
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setTab('contacts');
-            setMobilePane('list');
-            handleSearch('');
-          }}
-          className={`py-1 rounded-lg ${tab === 'contacts' ? 'bg-sky-200' : ''}`}
-        >
-          Kontak
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setTab('profile');
-            setMobilePane('room');
-          }}
-          className={`py-1 rounded-lg ${tab === 'profile' ? 'bg-pink-200' : ''}`}
-        >
-          Profil
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setTab('settings');
-            setMobilePane('room');
-          }}
-          className={`py-1 rounded-lg ${tab === 'settings' ? 'bg-neutral-200' : ''}`}
-        >
-          Setelan
-        </button>
-      </nav>
+      {!isMobileChatFullscreen && (
+        <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t-2 border-neutral-900 grid grid-cols-5 py-1.5 px-1 text-[11px] font-black">
+          <button type="button" onClick={() => setTab('home')} className={`py-1 rounded-lg ${tab === 'home' ? 'bg-amber-300' : ''}`}>
+            Home
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('chat');
+              setMobilePane('list');
+            }}
+            className={`py-1 rounded-lg ${tab === 'chat' ? 'bg-emerald-300' : ''}`}
+          >
+            Chat
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('contacts');
+              setMobilePane('list');
+              fetchContactState(user.id);
+            }}
+            className={`py-1 rounded-lg ${tab === 'contacts' ? 'bg-sky-200' : ''}`}
+          >
+            Kontak
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('profile');
+              setMobilePane('room');
+            }}
+            className={`py-1 rounded-lg ${tab === 'profile' ? 'bg-pink-200' : ''}`}
+          >
+            Profil
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('settings');
+              setMobilePane('room');
+            }}
+            className={`py-1 rounded-lg ${tab === 'settings' ? 'bg-neutral-200' : ''}`}
+          >
+            Setelan
+          </button>
+        </nav>
+      )}
 
       {deleteTarget && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-3">
@@ -1345,7 +1525,6 @@ export default function App() {
             <h3 className="font-black text-base">
               {deleteTarget.type === 'conversation' ? 'Hapus Percakapan?' : 'Hapus Pesan?'}
             </h3>
-
             <button
               type="button"
               onClick={() =>
@@ -1357,7 +1536,6 @@ export default function App() {
             >
               Hapus untuk saya
             </button>
-
             {(deleteTarget.type === 'conversation' || deleteTarget.msg?.sender_id === user.id) && (
               <button
                 type="button"
@@ -1371,7 +1549,6 @@ export default function App() {
                 Hapus untuk semua
               </button>
             )}
-
             <button
               type="button"
               onClick={() => setDeleteTarget(null)}
@@ -1443,12 +1620,37 @@ export default function App() {
       )}
 
       {activeStoryGroup && (
-        <StoryViewer
-          group={activeStoryGroup}
-          currentUser={user}
-          onClose={() => setActiveStoryGroup(null)}
-          onDeleteStory={handleDeleteStory}
-        />
+        <div className="fixed inset-0 z-50 bg-black/80 flex flex-col">
+          <div className="flex-1 overflow-y-auto">
+            <StoryViewer
+              group={activeStoryGroup}
+              currentUser={user}
+              onClose={() => setActiveStoryGroup(null)}
+              onDeleteStory={handleDeleteStory}
+            />
+          </div>
+
+          {activeStoryGroup.user_id !== user.id && (
+            <form
+              onSubmit={handleReplyStory}
+              className="p-3 bg-neutral-950 border-t border-white/20 flex items-center gap-2"
+            >
+              <input
+                value={storyReply}
+                onChange={(e) => setStoryReply(e.target.value)}
+                placeholder={`Balas story @${activeStoryGroup.username}...`}
+                className="flex-1 rounded-xl px-3 py-2 text-sm bg-white text-neutral-900"
+              />
+              <button
+                type="submit"
+                disabled={submitting}
+                className="neo-btn bg-emerald-400 px-4 py-2 rounded-xl text-sm font-black disabled:opacity-60"
+              >
+                Balas
+              </button>
+            </form>
+          )}
+        </div>
       )}
     </div>
   );
