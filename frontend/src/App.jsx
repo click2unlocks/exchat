@@ -342,6 +342,7 @@ export default function App() {
       }
       grouped.get(s.user_id).items.push({
         ...s,
+        created_at: s.created_at || new Date().toISOString(),
         media_url: s.media_path ? getStorageUrl(s.media_path) : '',
       });
     }
@@ -363,6 +364,7 @@ export default function App() {
     setConversations(convs);
     setStories(storyGroups);
     setNotifications(notifs);
+    return { convs, storyGroups, notifs };
   }
 
   useEffect(() => {
@@ -925,11 +927,36 @@ export default function App() {
     }
   }
 
-  async function handleDeleteStory(storyId) {
+  async function handleDeleteStory(storyOrId) {
     if (!supabase || !user) return;
-    await supabase.from('stories').delete().eq('id', storyId).eq('user_id', user.id);
-    setActiveStoryGroup(null);
+    const story = typeof storyOrId === 'object' ? storyOrId : { id: storyOrId };
+    if (!story?.id) return;
+
+    if (story.media_path) {
+      const cleanPath = String(story.media_path).replace(/^\/+/, '');
+      await supabase.storage.from(MEDIA_BUCKET).remove([cleanPath]).catch(() => {});
+    }
+
+    const { error: delErr } = await supabase
+      .from('stories')
+      .delete()
+      .eq('id', story.id)
+      .eq('user_id', user.id);
+
+    if (delErr) {
+      setError(delErr.message || 'Gagal menghapus story');
+      showToast('Gagal menghapus story');
+      return;
+    }
+
+    setActiveStoryGroup((prev) => {
+      if (!prev) return null;
+      const remaining = (prev.items || []).filter((it) => it.id !== story.id);
+      return remaining.length ? { ...prev, items: remaining } : null;
+    });
+
     await refreshAll(user.id);
+    showToast('Story dihapus');
   }
 
   function onAvatarChange(e) {
