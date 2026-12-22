@@ -1,15 +1,47 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { supabase } from '../supabaseClient';
 
-const MEDIA_BUCKET = import.meta.env.VITE_SUPABASE_STORAGE_BUCKET || 'exchat-media';
+const ENV_BUCKET = import.meta.env.VITE_SUPABASE_STORAGE_BUCKET || 'exchat-media';
+const CANDIDATE_BUCKETS = [...new Set([ENV_BUCKET, 'exchat-media', 'EXCHAT-MEDIA'].filter(Boolean))];
 
-function resolveMediaUrl(pathOrUrl) {
-  if (!pathOrUrl) return '';
-  const raw = String(pathOrUrl).trim();
-  if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
-  if (!supabase) return '';
-  const { data } = supabase.storage.from(MEDIA_BUCKET).getPublicUrl(raw.replace(/^\/+/, ''));
-  return data?.publicUrl || '';
+function normalizeStoragePath(rawValue, bucketName) {
+  if (!rawValue) return '';
+  let clean = String(rawValue).trim();
+  if (!clean) return '';
+
+  if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    return clean;
+  }
+
+  clean = clean.replace(/^\/+/, '');
+  const prefixA = `${bucketName}/`;
+  const prefixB = `public/${bucketName}/`;
+  if (clean.startsWith(prefixB)) clean = clean.slice(prefixB.length);
+  if (clean.startsWith(prefixA)) clean = clean.slice(prefixA.length);
+  return clean;
+}
+
+function buildCandidateUrls(story) {
+  const direct = story?.media_url || story?.media_path;
+  if (!direct) return [];
+
+  const raw = String(direct).trim();
+  if (raw.startsWith('http://') || raw.startsWith('https://')) {
+    return [raw];
+  }
+
+  if (!supabase) return [];
+
+  const urls = [];
+  for (const bucket of CANDIDATE_BUCKETS) {
+    const path = normalizeStoragePath(raw, bucket);
+    if (!path) continue;
+    const { data } = supabase.storage.from(bucket).getPublicUrl(path);
+    if (data?.publicUrl && !urls.includes(data.publicUrl)) {
+      urls.push(data.publicUrl);
+    }
+  }
+  return urls;
 }
 
 function formatTime(ts) {
@@ -21,17 +53,26 @@ function formatTime(ts) {
 
 function ViewerAvatar({ src, name }) {
   const [failed, setFailed] = useState(false);
-  const url = resolveMediaUrl(src);
   const initial = (name || '?').trim().charAt(0).toUpperCase() || '?';
+
+  const avatarUrl = useMemo(() => {
+    if (!src) return '';
+    const raw = String(src).trim();
+    if (raw.startsWith('http://') || raw.startsWith('https://')) return raw;
+    if (!supabase) return '';
+    const bucket = CANDIDATE_BUCKETS[0];
+    const path = normalizeStoragePath(raw, bucket);
+    return supabase.storage.from(bucket).getPublicUrl(path).data?.publicUrl || '';
+  }, [src]);
 
   useEffect(() => {
     setFailed(false);
   }, [src]);
 
-  if (url && !failed) {
+  if (avatarUrl && !failed) {
     return (
       <img
-        src={url}
+        src={avatarUrl}
         alt={name || 'Viewer'}
         onError={() => setFailed(true)}
         className="w-9 h-9 rounded-full object-cover border border-white/30 shrink-0 bg-amber-200"
@@ -48,12 +89,15 @@ function ViewerAvatar({ src, name }) {
 
 export default function StoryViewer({ group, currentUser, onClose, onDeleteStory }) {
   const [index, setIndex] = useState(0);
-  const [mediaFailed, setMediaFailed] = useState(false);
+  const [urlIndex, setUrlIndex] = useState(0);
+  const [mediaExhausted, setMediaExhausted] = useState(false);
   const [viewers, setViewers] = useState([]);
   const [showViewersSheet, setShowViewersSheet] = useState(false);
 
   const items = Array.isArray(group?.items) ? group.items : [];
   const story = items[index] || items[0] || null;
+  const candidateUrls = useMemo(() => buildCandidateUrls(story), [story]);
+  const activeMediaUrl = candidateUrls[urlIndex] || '';
 
   useEffect(() => {
     setIndex(0);
@@ -61,7 +105,8 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
   }, [group?.user_id]);
 
   useEffect(() => {
-    setMediaFailed(false);
+    setUrlIndex(0);
+    setMediaExhausted(false);
     setShowViewersSheet(false);
   }, [story?.id]);
 
@@ -149,9 +194,16 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
   if (!story) return null;
 
   const isOwner = story.user_id === currentUser?.id;
-  const mediaUrl = resolveMediaUrl(story.media_url || story.media_path);
-  const isTextOnly = story.media_type === 'text' || (!mediaUrl && story.caption);
+  const isTextOnly = story.media_type === 'text' || (!candidateUrls.length && story.caption);
   const bgClass = story.bg_class || 'bg-amber-200';
+
+  function handleMediaError() {
+    if (urlIndex + 1 < candidateUrls.length) {
+      setUrlIndex((i) => i + 1);
+    } else {
+      setMediaExhausted(true);
+    }
+  }
 
   return (
     <div className="fixed inset-0 z-50 bg-neutral-950 text-white flex flex-col p-4">
@@ -196,25 +248,30 @@ export default function StoryViewer({ group, currentUser, onClose, onDeleteStory
               {story.caption}
             </p>
           </div>
-        ) : story.media_type === 'video' && mediaUrl && !mediaFailed ? (
+        ) : story.media_type === 'video' && activeMediaUrl && !mediaExhausted ? (
           <video
-            src={mediaUrl}
+            key={activeMediaUrl}
+            src={activeMediaUrl}
             controls
             autoPlay
             playsInline
-            onError={() => setMediaFailed(true)}
+            onError={handleMediaError}
             className="max-h-[60vh] w-full max-w-md rounded-xl neo-card object-contain bg-black"
           />
-        ) : mediaUrl && !mediaFailed ? (
+        ) : activeMediaUrl && !mediaExhausted ? (
           <img
-            src={mediaUrl}
+            key={activeMediaUrl}
+            src={activeMediaUrl}
             alt="story"
-            onError={() => setMediaFailed(true)}
+            onError={handleMediaError}
             className="max-h-[60vh] max-w-full rounded-xl neo-card object-contain"
           />
         ) : (
-          <div className="bg-neutral-900 border border-white/20 rounded-xl px-4 py-3 text-sm text-neutral-300">
-            Media story tidak dapat dimuat
+          <div className="bg-neutral-900 border border-white/20 rounded-xl px-4 py-3 text-xs text-neutral-300 text-center space-y-1 max-w-sm">
+            <div className="font-bold">Media story tidak dapat dimuat</div>
+            {story.media_path && (
+              <div className="text-[10px] opacity-70 break-all">{story.media_path}</div>
+            )}
           </div>
         )}
 
